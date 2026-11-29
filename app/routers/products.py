@@ -34,7 +34,17 @@ async def get_products(
     elif sort == "price_desc":
         cursor = cursor.sort("price", -1)
     elif sort == "rating":
-        cursor = cursor.sort("rating", -1)
+        items = await cursor.to_list(length=1000)
+        items.sort(
+            key=lambda p: (
+                1 if int(p.get("reviews") or 0) > 0 else 0,
+                float(p.get("rating") or 0.0),
+                int(p.get("reviews") or 0),
+                int(p.get("id") or 0),
+            ),
+            reverse=True,
+        )
+        return clean_docs(items)
     else:
         cursor = cursor.sort("id", -1)
 
@@ -86,14 +96,20 @@ async def add_product(payload: ProductCreate, admin: dict = Depends(get_current_
         variants = payload.variants if payload.variants else ["18K Champagne Gold"]
     images = payload.images if payload.images else ([payload.img] if payload.img else ["product_flower_necklace.jpg"])
 
+    review_count = int(payload.reviews) if payload.reviews is not None else 0
+    rating_val = float(payload.rating) if payload.rating is not None else 0.0
+    if review_count <= 0:
+        review_count = 0
+        rating_val = 0.0
+
     doc = {
         "id": pid,
         "name": payload.name,
         "price": float(payload.price),
         "oldPrice": float(payload.oldPrice) if payload.oldPrice is not None else None,
         "category": payload.category,
-        "rating": float(payload.rating) if payload.rating else 5.0,
-        "reviews": int(payload.reviews) if payload.reviews else 0,
+        "rating": rating_val,
+        "reviews": review_count,
         "img": payload.img or "product_flower_necklace.jpg",
         "badges": list(payload.badges or []),
         "inStock": bool(payload.inStock),
@@ -120,7 +136,11 @@ async def update_product(product_id: int, payload: ProductUpdate, admin: dict = 
         raise HTTPException(status_code=404, detail=f"Product with ID {product_id} not found.")
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    update_data = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    payload_dict = payload.model_dump(exclude_unset=True)
+    update_data = {
+        k: v for k, v in payload_dict.items()
+        if v is not None or k == "oldPrice"
+    }
     if "colorVariants" in update_data and update_data["colorVariants"] is not None:
         update_data["colorVariants"] = [v.model_dump() if hasattr(v, "model_dump") else v for v in update_data["colorVariants"]]
         if "variants" not in update_data or not update_data["variants"]:
