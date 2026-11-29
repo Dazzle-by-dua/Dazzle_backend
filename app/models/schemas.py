@@ -16,7 +16,7 @@ class ProductBase(BaseModel):
     price: float
     oldPrice: Optional[float] = None
     category: str
-    rating: Optional[float] = 5.0
+    rating: Optional[float] = 0.0
     reviews: Optional[int] = 0
     img: Optional[str] = "product_flower_necklace.jpg"
     badges: Optional[List[str]] = Field(default_factory=list)

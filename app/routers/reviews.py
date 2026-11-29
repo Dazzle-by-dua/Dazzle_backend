@@ -19,6 +19,92 @@ from app.security import (
 router = APIRouter(prefix="/api/reviews", tags=["Reviews"])
 
 
+async def compute_and_update_product_rating(db, prod: dict) -> dict:
+    """Recalculate and persist a single product's rating and review count from approved reviews."""
+    pid = prod.get("id")
+    pname = (prod.get("name") or "").strip()
+
+    or_clauses = []
+    if pid is not None:
+        or_clauses.append({"product_id": pid})
+        or_clauses.append({"product_id": str(pid)})
+        try:
+            or_clauses.append({"product_id": int(pid)})
+        except (TypeError, ValueError):
+            pass
+
+    if pname:
+        or_clauses.append({
+            "$and": [
+                {"$or": [{"product_id": None}, {"product_id": {"$exists": False}}, {"product_id": ""}]},
+                {"product": {"$regex": f"^\\s*{re.escape(pname)}\\s*$", "$options": "i"}},
+            ]
+        })
+
+    if not or_clauses:
+        return {"id": pid, "rating": 0.0, "reviews": 0}
+
+    approved_reviews = await db.reviews.find({
+        "approved": True,
+        "$or": or_clauses,
+    }).to_list(length=5000)
+
+    valid_ratings = []
+    for rev in approved_reviews:
+        try:
+            val = float(rev.get("rating"))
+            if 1.0 <= val <= 5.0:
+                valid_ratings.append(val)
+        except (TypeError, ValueError):
+            continue
+
+    review_count = len(valid_ratings)
+    avg_rating = round(sum(valid_ratings) / review_count, 1) if review_count > 0 else 0.0
+
+    await db.products.update_one(
+        {"id": pid},
+        {"$set": {"rating": avg_rating, "reviews": review_count}},
+    )
+    return {"id": pid, "rating": avg_rating, "reviews": review_count}
+
+
+async def recalculate_product_rating(
+    db,
+    product_id: Any = None,
+    product_name: Optional[str] = None,
+) -> None:
+    """Find matching product(s) by ID or name and recalculate their rating and review count."""
+    targets = []
+    pid_str = str(product_id).strip() if product_id is not None else ""
+    if pid_str:
+        id_candidates: List[Any] = [pid_str]
+        if pid_str.isdigit():
+            id_candidates.append(int(pid_str))
+        targets = await db.products.find({"id": {"$in": id_candidates}}).to_list(length=50)
+    elif product_name and product_name.strip() and product_name.strip().lower() != "general":
+        clean_name = product_name.strip()
+        targets = await db.products.find({
+            "name": {"$regex": f"^\\s*{re.escape(clean_name)}\\s*$", "$options": "i"}
+        }).to_list(length=50)
+
+    seen_ids = set()
+    for prod in targets:
+        pid = prod.get("id")
+        if pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        await compute_and_update_product_rating(db, prod)
+
+
+async def recalculate_all_product_ratings(db) -> List[dict]:
+    """Recalculate rating and review count for every product in db.products."""
+    products = await db.products.find({}).to_list(length=5000)
+    results = []
+    for prod in products:
+        results.append(await compute_and_update_product_rating(db, prod))
+    return results
+
+
 async def check_customer_review_eligibility(
     db,
     customer: dict,
@@ -362,6 +448,7 @@ async def add_review(
             "created_at": now_iso
         }
         await db.reviews.insert_one(doc)
+        await recalculate_product_rating(db, product_id=doc.get("product_id"), product_name=doc.get("product"))
         return clean_doc(doc)
 
     # 2. Customer submission with authoritative verification
@@ -443,6 +530,7 @@ async def add_review(
         "created_at": now_iso
     }
     await db.reviews.insert_one(doc)
+    await recalculate_product_rating(db, product_id=prod["id"], product_name=prod["name"])
     return clean_doc(doc)
 
 
@@ -520,15 +608,23 @@ async def update_review(
 
         await db.reviews.update_one({"id": review_id}, {"$set": update_data})
         updated = await db.reviews.find_one({"id": review_id})
+        await recalculate_product_rating(db, product_id=existing.get("product_id"), product_name=existing.get("product"))
+        if (updated.get("product_id"), updated.get("product")) != (existing.get("product_id"), existing.get("product")):
+            await recalculate_product_rating(db, product_id=updated.get("product_id"), product_name=updated.get("product"))
         return clean_doc(updated)
 
     # Admin update
     update_data = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    if "rating" in update_data:
+        update_data["rating"] = max(1, min(5, int(update_data["rating"])))
     update_data["updated_at"] = now_iso
     if update_data:
         await db.reviews.update_one({"id": review_id}, {"$set": update_data})
 
     updated = await db.reviews.find_one({"id": review_id})
+    await recalculate_product_rating(db, product_id=existing.get("product_id"), product_name=existing.get("product"))
+    if (updated.get("product_id"), updated.get("product")) != (existing.get("product_id"), existing.get("product")):
+        await recalculate_product_rating(db, product_id=updated.get("product_id"), product_name=updated.get("product"))
     return clean_doc(updated)
 
 
@@ -587,6 +683,7 @@ async def toggle_review_status(review_id: int, payload: ReviewStatusUpdate, admi
 
     await db.reviews.update_one({"id": review_id}, {"$set": {"approved": payload.approved}})
     updated = await db.reviews.find_one({"id": review_id})
+    await recalculate_product_rating(db, product_id=updated.get("product_id"), product_name=updated.get("product"))
     return clean_doc(updated)
 
 
@@ -598,5 +695,6 @@ async def delete_review(review_id: int, admin: dict = Depends(get_current_admin)
         raise HTTPException(status_code=404, detail="Review not found.")
 
     await db.reviews.delete_one({"id": review_id})
+    await recalculate_product_rating(db, product_id=existing.get("product_id"), product_name=existing.get("product"))
     return {"success": True, "message": f"Review {review_id} deleted."}
 
