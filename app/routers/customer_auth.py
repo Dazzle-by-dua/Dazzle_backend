@@ -1,9 +1,10 @@
 import re
+import logging
 import secrets
 import datetime
 import urllib.parse
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, status, Depends, Response, Header, Cookie
+from fastapi import APIRouter, HTTPException, status, Depends, Response, Request, Header, Cookie
 
 from app.config import (
     IS_PRODUCTION,
@@ -13,7 +14,9 @@ from app.config import (
     CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS
 )
 from app.database import get_database, clean_doc, clean_docs
+from app.rate_limiter import RateLimiter, _get_client_ip
 from app.security import (
+    DUMMY_PASSWORD_HASH,
     verify_password,
     get_password_hash,
     hash_secret_hmac,
@@ -40,6 +43,12 @@ from app.resend_service import (
 )
 
 router = APIRouter(prefix="/api/customer", tags=["Customer Authentication"])
+security_logger = logging.getLogger("dazzle.security")
+
+customer_login_ip_limiter = RateLimiter(max_requests=20, window_seconds=900, key_prefix="cust_login_ip")
+customer_signup_ip_limiter = RateLimiter(max_requests=15, window_seconds=900, key_prefix="cust_signup_ip")
+customer_otp_verify_limiter = RateLimiter(max_requests=15, window_seconds=900, key_prefix="cust_otp_ip")
+customer_forgot_ip_limiter = RateLimiter(max_requests=10, window_seconds=900, key_prefix="cust_forgot_ip")
 
 
 def normalize_email(email: str) -> str:
@@ -54,25 +63,43 @@ def validate_email_format(email: str) -> bool:
     return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email))
 
 
-def set_customer_cookie(response: Response, token: str, days: int = 7):
-    """Set secure, HttpOnly session cookie for customer authentication."""
+def set_customer_cookie(response: Response, token: str, days: int = 7, csrf_token: Optional[str] = None) -> str:
+    """Set secure, HttpOnly session cookie and paired CSRF cookie for customer authentication."""
     samesite_policy = "none" if IS_PRODUCTION else "lax"
+    max_age = days * 86400
     response.set_cookie(
         key="customer_token",
         value=token,
         httponly=True,
         secure=IS_PRODUCTION,
         samesite=samesite_policy,
-        max_age=days * 86400,
+        max_age=max_age,
         path="/"
     )
+    csrf_val = csrf_token or secrets.token_urlsafe(32)
+    response.set_cookie(
+        key="csrf_token",
+        value=csrf_val,
+        httponly=True,
+        secure=IS_PRODUCTION,
+        samesite=samesite_policy,
+        max_age=max_age,
+        path="/"
+    )
+    return csrf_val
 
 
 def clear_customer_cookie(response: Response):
-    """Cleanly delete customer session cookie."""
+    """Cleanly delete customer session and CSRF cookies."""
     samesite_policy = "none" if IS_PRODUCTION else "lax"
     response.delete_cookie(
         key="customer_token",
+        path="/",
+        secure=IS_PRODUCTION,
+        samesite=samesite_policy
+    )
+    response.delete_cookie(
+        key="csrf_token",
         path="/",
         secure=IS_PRODUCTION,
         samesite=samesite_policy
@@ -84,11 +111,12 @@ def clear_customer_cookie(response: Response):
 # =========================================================================
 
 @router.post("/auth/signup/initiate")
-async def signup_initiate(payload: CustomerSignupInitiateRequest):
+async def signup_initiate(payload: CustomerSignupInitiateRequest, request: Request):
     """
     Stage 1: Validate name and email, generate cryptographically random 6-digit OTP,
-    and send OTP verification email.
+    and send OTP verification email. Rate-limited per IP and per-email cooldown.
     """
+    await customer_signup_ip_limiter.check_request(request)
     email = normalize_email(payload.email)
     name = payload.name.strip()
 
@@ -258,11 +286,12 @@ async def signup_resend_otp(payload: CustomerSignupResendOTPRequest):
 
 
 @router.post("/auth/signup/verify-otp")
-async def signup_verify_otp(payload: CustomerSignupVerifyOTPRequest):
+async def signup_verify_otp(payload: CustomerSignupVerifyOTPRequest, request: Request):
     """
     Stage 2: Atomically verify customer's 6-digit OTP.
     Upon success, invalidate the OTP and issue a short-lived single-use signup-verification token.
     """
+    await customer_otp_verify_limiter.check_request(request)
     email = normalize_email(payload.email)
     otp_clean = str(payload.otp).strip()
 
@@ -290,19 +319,6 @@ async def signup_verify_otp(payload: CustomerSignupVerifyOTPRequest):
                 detail="Verification code has expired. Please request a new code."
             )
 
-    # Check failed attempts (max 5)
-    attempts = int(pending.get("attempts", 0))
-    if attempts >= 5:
-        # Invalidate OTP on attempt limit exhaustion
-        await db.customer_signups.update_one(
-            {"email": email},
-            {"$set": {"otp_verifier": None, "updated_at": now.isoformat()}}
-        )
-        raise HTTPException(
-            status_code=400,
-            detail="Too many invalid attempts. This verification code is no longer valid. Please request a new one."
-        )
-
     stored_verifier = pending.get("otp_verifier")
     if not stored_verifier:
         raise HTTPException(
@@ -310,35 +326,50 @@ async def signup_verify_otp(payload: CustomerSignupVerifyOTPRequest):
             detail="Verification code has already been used or expired. Please request a new one."
         )
 
-    # Compare HMAC verifiers in constant time
+    # Compare HMAC verifiers in constant time, and increment attempts atomically on failure
     supplied_verifier = hash_secret_hmac(otp_clean)
     if not secrets.compare_digest(supplied_verifier, stored_verifier):
-        await db.customer_signups.update_one(
-            {"email": email},
-            {"$inc": {"attempts": 1}}
+        updated = await db.customer_signups.find_one_and_update(
+            {"email": email, "attempts": {"$lt": 5}},
+            {"$inc": {"attempts": 1}},
+            return_document=True,
         )
-        remaining = 4 - attempts
+        new_attempts = int((updated or {}).get("attempts", 5))
+        if not updated or new_attempts >= 5:
+            await db.customer_signups.update_one(
+                {"email": email},
+                {"$set": {"otp_verifier": None, "updated_at": now.isoformat()}}
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="Too many invalid attempts. This verification code is no longer valid. Please request a new one."
+            )
+        remaining = max(0, 5 - new_attempts)
         msg = f"Invalid verification code. {remaining} attempt{'s' if remaining != 1 else ''} remaining." if remaining > 0 else "Invalid code. Please request a new one."
         raise HTTPException(status_code=400, detail=msg)
 
-    # Generate single-use, high-entropy signup-verification token
+    # Atomically claim verified state only if attempts < 5 and otp_verifier matches
     signup_token = secrets.token_urlsafe(32)
     signup_token_hash = hash_secret_hmac(signup_token)
     signup_token_expires = now + datetime.timedelta(minutes=15)
 
-    # Atomically invalidate OTP and save signup token
-    await db.customer_signups.update_one(
-        {"email": email},
+    claimed = await db.customer_signups.find_one_and_update(
+        {"email": email, "verified": False, "otp_verifier": stored_verifier, "attempts": {"$lt": 5}},
         {
             "$set": {
                 "verified": True,
-                "otp_verifier": None,  # Immediately invalidate OTP
+                "otp_verifier": None,
                 "signup_token_hash": signup_token_hash,
                 "signup_token_expires": signup_token_expires,
                 "updated_at": now.isoformat()
             }
         }
     )
+    if not claimed:
+        raise HTTPException(
+            status_code=400,
+            detail="Verification code has already been used or invalidated. Please request a new one."
+        )
 
     return {
         "success": True,
@@ -348,7 +379,11 @@ async def signup_verify_otp(payload: CustomerSignupVerifyOTPRequest):
 
 
 @router.post("/auth/signup/complete")
-async def signup_complete(payload: CustomerSignupCompleteRequest, response: Response):
+async def signup_complete(
+    payload: CustomerSignupCompleteRequest,
+    response: Response,
+    x_auth_mode: Optional[str] = Header(None, alias="X-Auth-Mode"),
+):
     """
     Stage 3: Verify the backend signup token, enforce password rules,
     create customer account with Argon2id hash, and issue authenticated session.
@@ -360,8 +395,8 @@ async def signup_complete(payload: CustomerSignupCompleteRequest, response: Resp
     if password != confirm_password:
         raise HTTPException(status_code=400, detail="Passwords do not match.")
 
-    if len(password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters long.")
+    if not password.strip() or len(password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters long and not whitespace-only.")
 
     if len(password) > 128:
         raise HTTPException(status_code=400, detail="Password cannot exceed 128 characters.")
@@ -420,7 +455,8 @@ async def signup_complete(payload: CustomerSignupCompleteRequest, response: Resp
 
     # Create session token
     token = create_customer_access_token(customer_doc)
-    set_customer_cookie(response, token, days=CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS)
+    csrf_val = set_customer_cookie(response, token, days=CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS)
+    cookie_only = (x_auth_mode or "").strip().lower() == "cookie"
 
     return {
         "success": True,
@@ -430,7 +466,8 @@ async def signup_complete(payload: CustomerSignupCompleteRequest, response: Resp
             "name": customer_doc["name"],
             "email": email
         },
-        "token": token
+        "token": None if cookie_only else token,
+        "csrf_token": csrf_val
     }
 
 
@@ -439,45 +476,55 @@ async def signup_complete(payload: CustomerSignupCompleteRequest, response: Resp
 # =========================================================================
 
 @router.post("/auth/login")
-async def customer_login(payload: CustomerLoginRequest, response: Response):
+async def customer_login(
+    payload: CustomerLoginRequest,
+    response: Response,
+    request: Request,
+    x_auth_mode: Optional[str] = Header(None, alias="X-Auth-Mode"),
+):
     """
     Authenticate customer with email and password.
-    Includes rate-limiting, brute force defense, and automatic Argon2id migration.
+    Includes IP rate-limiting, atomic brute force defense, constant-time mitigation, and Argon2id migration.
     """
+    await customer_login_ip_limiter.check_request(request)
+
     email = normalize_email(payload.email)
     password = payload.password
     db = get_database()
     now = datetime.datetime.now(datetime.timezone.utc)
     now_iso = now.isoformat()
+    client_ip = _get_client_ip(request)
 
     # Brute force protection check (max 5 failed attempts in past 15 min)
     attempt_record = await db.customer_login_attempts.find_one({"email": email})
     if attempt_record:
-        failed_count = int(attempt_record.get("count", 0))
         lockout_until = attempt_record.get("lockout_until")
         if lockout_until:
             try:
                 lockout_dt = datetime.datetime.fromisoformat(lockout_until)
+                if lockout_dt.tzinfo is None:
+                    lockout_dt = lockout_dt.replace(tzinfo=datetime.timezone.utc)
                 if now < lockout_dt:
                     wait_minutes = max(1, int((lockout_dt - now).total_seconds() / 60))
                     raise HTTPException(
                         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                         detail=f"Too many failed login attempts. Please try again in {wait_minutes} minutes or reset your password."
                     )
+            except HTTPException:
+                raise
             except (ValueError, TypeError):
                 pass
 
     customer = await db.customers.find_one({"email": email})
 
-    # Generic error message to never reveal account existence
     invalid_creds_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid email or password. Please try again."
     )
 
-    if not customer:
-        # Record failed attempt against this email
-        await db.customer_login_attempts.update_one(
+    if not customer or not customer.get("is_verified", True):
+        verify_password(password, DUMMY_PASSWORD_HASH)
+        res = await db.customer_login_attempts.find_one_and_update(
             {"email": email},
             {
                 "$inc": {"count": 1},
@@ -486,31 +533,38 @@ async def customer_login(payload: CustomerLoginRequest, response: Response):
                     "expires_at": now + datetime.timedelta(minutes=15)
                 }
             },
-            upsert=True
+            upsert=True,
+            return_document=True,
         )
+        if int((res or {}).get("count", 1)) >= 5:
+            await db.customer_login_attempts.update_one(
+                {"email": email},
+                {"$set": {"lockout_until": (now + datetime.timedelta(minutes=15)).isoformat()}}
+            )
+        security_logger.warning(f"Failed customer login attempt for '{email}' from IP {client_ip}.")
         raise invalid_creds_exception
 
-    # Verify password hash
     stored_hash = customer.get("password_hash", "")
     if not verify_password(password, stored_hash):
-        new_count = 1
-        if attempt_record:
-            new_count = int(attempt_record.get("count", 0)) + 1
-
-        update_fields = {
-            "count": new_count,
-            "updated_at": now_iso,
-            "expires_at": now + datetime.timedelta(minutes=15)
-        }
-        if new_count >= 5:
-            # 15-minute temporary lockout
-            update_fields["lockout_until"] = (now + datetime.timedelta(minutes=15)).isoformat()
-
-        await db.customer_login_attempts.update_one(
+        res = await db.customer_login_attempts.find_one_and_update(
             {"email": email},
-            {"$set": update_fields},
-            upsert=True
+            {
+                "$inc": {"count": 1},
+                "$set": {
+                    "updated_at": now_iso,
+                    "expires_at": now + datetime.timedelta(minutes=15)
+                }
+            },
+            upsert=True,
+            return_document=True,
         )
+        new_count = int((res or {}).get("count", 1))
+        if new_count >= 5:
+            await db.customer_login_attempts.update_one(
+                {"email": email},
+                {"$set": {"lockout_until": (now + datetime.timedelta(minutes=15)).isoformat()}}
+            )
+        security_logger.warning(f"Failed customer password check (#{new_count}) for '{email}' from IP {client_ip}.")
         raise invalid_creds_exception
 
     # Clear failed attempt counter on successful login
@@ -524,18 +578,21 @@ async def customer_login(payload: CustomerLoginRequest, response: Response):
             {"$set": {"password_hash": new_argon2_hash, "updated_at": now_iso}}
         )
 
-    # Update last login timestamp
+    # Ensure token_version exists and update last login timestamp
+    current_tv = int(customer.get("token_version") if customer.get("token_version") is not None else 1)
     await db.customers.update_one(
         {"_id": customer["_id"]},
-        {"$set": {"last_login_at": now_iso}}
+        {"$set": {"last_login_at": now_iso, "token_version": current_tv}}
     )
+    customer["token_version"] = current_tv
 
     # Issue customer JWT session
     days = 30 if payload.remember_me else CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS
     expires_delta = datetime.timedelta(days=days)
     token = create_customer_access_token(customer, expires_delta=expires_delta)
 
-    set_customer_cookie(response, token, days=days)
+    csrf_val = set_customer_cookie(response, token, days=days)
+    cookie_only = (x_auth_mode or "").strip().lower() == "cookie"
 
     return {
         "success": True,
@@ -545,7 +602,32 @@ async def customer_login(payload: CustomerLoginRequest, response: Response):
             "name": customer.get("name", "Customer"),
             "email": customer["email"]
         },
-        "token": token
+        "token": None if cookie_only else token,
+        "csrf_token": csrf_val
+    }
+
+
+@router.post("/auth/session/migrate")
+async def migrate_legacy_customer_session(
+    response: Response,
+    current_customer: dict = Depends(get_current_customer)
+):
+    """Controlled migration from legacy browser-stored Bearer token to HttpOnly cookie + CSRF token."""
+    db = get_database()
+    customer = await db.customers.find_one({"email": current_customer["email"].strip().lower()})
+    if not customer:
+        raise HTTPException(status_code=401, detail="Customer account not found.")
+
+    token = create_customer_access_token(customer)
+    csrf_val = set_customer_cookie(response, token, days=CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS)
+    return {
+        "success": True,
+        "user": {
+            "id": customer.get("id") or str(customer.get("_id")),
+            "name": customer.get("name", "Customer"),
+            "email": customer["email"]
+        },
+        "csrf_token": csrf_val
     }
 
 
@@ -567,10 +649,10 @@ async def customer_logout(response: Response, current_customer: Optional[dict] =
     """Sign out customer and cleanly invalidate session cookie."""
     if current_customer:
         db = get_database()
-        # Increment token_version to invalidate outstanding tokens
+        new_tv = int(current_customer.get("token_version") or 1) + 1
         await db.customers.update_one(
             {"email": current_customer["email"]},
-            {"$inc": {"token_version": 1}}
+            {"$set": {"token_version": new_tv}}
         )
 
     clear_customer_cookie(response)
@@ -582,11 +664,13 @@ async def customer_logout(response: Response, current_customer: Optional[dict] =
 # =========================================================================
 
 @router.post("/auth/forgot-password")
-async def forgot_password_request(payload: CustomerForgotPasswordRequest):
+async def forgot_password_request(payload: CustomerForgotPasswordRequest, request: Request):
     """
     Stage 1: Generate high-entropy reset token and send branded reset email.
     Always returns a generic, safe response to prevent email enumeration.
+    Protected by IP rate limit and 60s per-email cooldown.
     """
+    await customer_forgot_ip_limiter.check_request(request)
     email = normalize_email(payload.email)
     generic_msg = "If an account exists with this email address, password reset instructions have been sent."
 
@@ -602,6 +686,18 @@ async def forgot_password_request(payload: CustomerForgotPasswordRequest):
 
     now = datetime.datetime.now(datetime.timezone.utc)
     now_iso = now.isoformat()
+
+    # Cooldown: prevent email bombing and repeated reset token invalidation
+    recent_reset = await db.password_resets.find_one({"email": email, "used": False})
+    if recent_reset and recent_reset.get("created_at"):
+        try:
+            last_dt = datetime.datetime.fromisoformat(recent_reset["created_at"])
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=datetime.timezone.utc)
+            if (now - last_dt).total_seconds() < 60:
+                return {"success": True, "message": generic_msg}
+        except (ValueError, TypeError):
+            pass
 
     # Rate limiting: invalidate any existing pending reset tokens for this email
     await db.password_resets.update_many(
@@ -677,7 +773,7 @@ async def verify_reset_token(token: str, email: str):
 
 
 @router.post("/auth/reset-password")
-async def complete_password_reset(payload: CustomerResetPasswordRequest):
+async def complete_password_reset(payload: CustomerResetPasswordRequest, response: Response):
     """
     Stage 3: Atomically consume reset token, update password hash with Argon2id,
     and revoke all previous customer sessions.
@@ -690,8 +786,8 @@ async def complete_password_reset(payload: CustomerResetPasswordRequest):
     if new_pass != confirm_pass:
         raise HTTPException(status_code=400, detail="Passwords do not match.")
 
-    if len(new_pass) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters long.")
+    if not new_pass.strip() or len(new_pass) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters long and not whitespace-only.")
 
     if len(new_pass) > 128:
         raise HTTPException(status_code=400, detail="Password cannot exceed 128 characters.")
@@ -729,20 +825,21 @@ async def complete_password_reset(payload: CustomerResetPasswordRequest):
         {"$set": {"used": True, "invalidated_at": now_iso}}
     )
 
-    # Update customer password with Argon2id and increment token_version to revoke active sessions
+    # Update customer password with Argon2id and explicitly bump token_version to revoke active sessions
     new_password_hash = get_password_hash(new_pass)
+    existing_cust = await db.customers.find_one({"email": email})
+    curr_tv = int(existing_cust.get("token_version") if (existing_cust and existing_cust.get("token_version") is not None) else 1)
     await db.customers.update_one(
         {"email": email},
         {
             "$set": {
                 "password_hash": new_password_hash,
+                "token_version": curr_tv + 1,
                 "updated_at": now_iso
-            },
-            "$inc": {
-                "token_version": 1  # Revokes all existing customer sessions
             }
         }
     )
+    clear_customer_cookie(response)
 
     # Dispatch security confirmation email
     customer = await db.customers.find_one({"email": email})

@@ -254,16 +254,18 @@ async def main(argv: Optional[List[str]] = None):
         hashed_pw = hash_password(password)
 
         if existing_admin and args.reset:
+            curr_tv = int(existing_admin.get("token_version") if existing_admin.get("token_version") is not None else 1)
             await db.admins.update_one(
                 {"_id": existing_admin["_id"]},
                 {
                     "$set": {
                         "password_hash": hashed_pw,
+                        "token_version": curr_tv + 1,
                         "updated_at": now_iso
                     }
                 }
             )
-            print(f"\n[SUCCESS] Successfully reset password for administrator '{existing_admin['username']}'.")
+            print(f"\n[SUCCESS] Successfully reset password and revoked active sessions for administrator '{existing_admin['username']}'.")
         else:
             admin_doc = {
                 "username": clean_username,
@@ -271,6 +273,7 @@ async def main(argv: Optional[List[str]] = None):
                 "password_hash": hashed_pw,
                 "name": name,
                 "role": role,
+                "token_version": 1,
                 "created_at": now_iso
             }
             await db.admins.insert_one(admin_doc)

@@ -83,9 +83,11 @@ async function runTests() {
     sessionStorage.clear();
     localStorage.clear();
 
-    // Mock fetch for /api/customer/auth/signup/complete
+    // Mock fetch for /api/customer/auth/signup/complete (HttpOnly cookie mode)
     global.fetch = async (url, options) => {
       assert(url.includes("/api/customer/auth/signup/complete"), `Unexpected URL: ${url}`);
+      assert.strictEqual(options.credentials, "include");
+      assert.strictEqual(options.headers["X-Auth-Mode"], "cookie");
       const body = JSON.parse(options.body);
       assert.strictEqual(body.email, "test@dazzlebydua.com");
       assert.strictEqual(body.signup_token, "valid_mock_token");
@@ -94,7 +96,8 @@ async function runTests() {
         ok: true,
         json: async () => ({
           success: true,
-          token: "jwt_token_signup_stage3_test",
+          token: null,
+          csrf_token: "csrf_signup_stage3_test",
           user: { id: "CUST-001", name: "Dua Fatima", email: "test@dazzlebydua.com" }
         })
       };
@@ -109,14 +112,14 @@ async function runTests() {
     );
 
     assert.strictEqual(res.success, true);
-    assert.strictEqual(res.token, "jwt_token_signup_stage3_test");
 
-    // Must be in sessionStorage
+    // Non-secret metadata must be in sessionStorage, NEVER a raw JWT token
     const sessStr = sessionStorage.getItem("dazzle_customer_session");
     assert(sessStr !== null, "sessionStorage should contain customer session");
     const sessObj = JSON.parse(sessStr);
     assert.strictEqual(sessObj.user.name, "Dua Fatima");
-    assert.strictEqual(sessObj.token, "jwt_token_signup_stage3_test");
+    assert.strictEqual(sessObj.token, undefined, "JWT token must NOT be stored in sessionStorage");
+    assert.strictEqual(sessionStorage.getItem("dazzle_csrf_token"), "csrf_signup_stage3_test");
 
     // Must NOT be in localStorage since rememberMe was false
     const localStr = localStorage.getItem("dazzle_customer_session");
@@ -126,18 +129,24 @@ async function runTests() {
   });
 
   // TEST 2: signupComplete with rememberMe = true
-  await asyncTest("signupComplete stores session in both sessionStorage and localStorage when rememberMe=true", async () => {
+  await asyncTest("signupComplete stores session metadata without JWT in both storages when rememberMe=true", async () => {
     sessionStorage.clear();
     localStorage.clear();
 
-    global.fetch = async () => ({
-      ok: true,
-      json: async () => ({
-        success: true,
-        token: "jwt_token_persistent_test",
-        user: { id: "CUST-002", name: "Persistent Customer", email: "remember@dazzlebydua.com" }
-      })
-    });
+    global.fetch = async (url) => {
+      if (url.includes("/api/auth/csrf")) {
+        return { ok: true, json: async () => ({ csrf_token: "csrf_auto_fetched" }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          token: null,
+          csrf_token: "csrf_persistent_test",
+          user: { id: "CUST-002", name: "Persistent Customer", email: "remember@dazzlebydua.com" }
+        })
+      };
+    };
 
     const res = await DazzleApi.customer.signupComplete(
       "remember@dazzlebydua.com",
@@ -149,28 +158,33 @@ async function runTests() {
 
     assert.strictEqual(res.success, true);
 
-    // Both storages must have session
     const sess = JSON.parse(sessionStorage.getItem("dazzle_customer_session"));
     const local = JSON.parse(localStorage.getItem("dazzle_customer_session"));
-    assert.strictEqual(sess.token, "jwt_token_persistent_test");
-    assert.strictEqual(local.token, "jwt_token_persistent_test");
+    assert.strictEqual(sess.token, undefined, "JWT token must NOT be stored in sessionStorage");
+    assert.strictEqual(local.token, undefined, "JWT token must NOT be stored in localStorage");
     assert.strictEqual(local.user.email, "remember@dazzlebydua.com");
   });
 
-  // TEST 3: customer.login with rememberMe = true and false
-  await asyncTest("customer.login preserves existing functionality with rememberMe", async () => {
+  // TEST 3: customer.login with rememberMe = true and CSRF double-submit verification
+  await asyncTest("customer.login preserves existing functionality without storing raw JWTs", async () => {
     sessionStorage.clear();
     localStorage.clear();
 
     global.fetch = async (url, options) => {
+      if (url.includes("/api/auth/csrf")) {
+        return { ok: true, json: async () => ({ csrf_token: "csrf_from_endpoint" }) };
+      }
       assert(url.includes("/api/customer/auth/login"));
+      assert.strictEqual(options.credentials, "include");
+      assert.strictEqual(options.headers["X-Auth-Mode"], "cookie");
       const body = JSON.parse(options.body);
       assert.strictEqual(body.remember_me, true);
       return {
         ok: true,
         json: async () => ({
           success: true,
-          token: "jwt_login_token",
+          token: null,
+          csrf_token: "csrf_login_tok",
           user: { id: "CUST-003", name: "Login User", email: "login@dazzlebydua.com" }
         })
       };
@@ -178,8 +192,34 @@ async function runTests() {
 
     const res = await DazzleApi.customer.login("login@dazzlebydua.com", "MyPass123!", true);
     assert.strictEqual(res.success, true);
-    assert.strictEqual(JSON.parse(localStorage.getItem("dazzle_customer_session")).token, "jwt_login_token");
-    assert.strictEqual(JSON.parse(sessionStorage.getItem("dazzle_customer_session")).token, "jwt_login_token");
+    assert.strictEqual(JSON.parse(localStorage.getItem("dazzle_customer_session")).token, undefined);
+    assert.strictEqual(JSON.parse(sessionStorage.getItem("dazzle_customer_session")).token, undefined);
+    assert.strictEqual(sessionStorage.getItem("dazzle_csrf_token"), "csrf_login_tok");
+  });
+
+  // TEST 3B: Controlled legacy session migration purges stored token
+  await asyncTest("legacy stored JWT tokens are migrated to HttpOnly cookies and purged from storage", async () => {
+    sessionStorage.clear();
+    localStorage.clear();
+    localStorage.setItem("dazzle_customer_session", JSON.stringify({
+      user: { id: "CUST-LEG", name: "Legacy User", email: "legacy@dazzlebydua.com" },
+      token: "legacy_bearer_jwt_should_be_wiped"
+    }));
+
+    let migrateCalled = false;
+    global.fetch = async (url, options) => {
+      if (url.includes("/api/customer/auth/session/migrate")) {
+        migrateCalled = true;
+        assert.strictEqual(options.headers["Authorization"], "Bearer legacy_bearer_jwt_should_be_wiped");
+        return { ok: true, json: async () => ({ success: true, csrf_token: "migrated_csrf" }) };
+      }
+      return { ok: true, json: async () => ({ id: "CUST-LEG", name: "Legacy User", email: "legacy@dazzlebydua.com" }) };
+    };
+
+    await DazzleApi.customer.me();
+    assert.strictEqual(migrateCalled, true, "Migration endpoint must be invoked once");
+    const migratedSess = JSON.parse(localStorage.getItem("dazzle_customer_session"));
+    assert.strictEqual(migratedSess.token, undefined, "Legacy token must be stripped from localStorage");
   });
 
   // TEST 4: customer.logout clears both sessionStorage and localStorage

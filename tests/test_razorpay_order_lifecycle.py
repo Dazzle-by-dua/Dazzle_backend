@@ -22,7 +22,9 @@ def mock_razorpay_env():
          patch("app.razorpay_service.RAZORPAY_KEY_ID", "rzp_test_mock_123"), \
          patch("app.razorpay_service.RAZORPAY_KEY_SECRET", "rzp_test_secret_mock_12345"), \
          patch("app.razorpay_service.RAZORPAY_WEBHOOK_SECRET", "rzp_webhook_secret_mock_12345"), \
-         patch("app.routers.webhooks.is_razorpay_configured", return_value=True):
+         patch("app.routers.webhooks.is_razorpay_configured", return_value=True), \
+         patch("app.resend_service.RESEND_API_KEY", "re_mock_test_key"), \
+         patch("app.resend_service.ADMIN_EMAIL", "owner@dazzlebydua.com"):
         yield
 
 def test_order_creation_does_not_send_admin_email():

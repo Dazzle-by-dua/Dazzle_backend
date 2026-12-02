@@ -24,10 +24,18 @@ def reset_db_state():
         token = login_res.json().get("token")
         if token:
             client.post("/api/backup/reset", headers={"Authorization": f"Bearer {token}"})
+    client.cookies.clear()
+    sec_key = RAZORPAY_KEY_SECRET or "test_secret_key"
+    wh_sec = RAZORPAY_WEBHOOK_SECRET or "test_secret_key"
+    with patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.razorpay_service.RAZORPAY_WEBHOOK_SECRET", wh_sec):
+        yield
+    client.cookies.clear()
 
 def get_auth_headers():
     login_res = client.post("/api/auth/login", json={"username": TEST_ADMIN_USERNAME, "password": TEST_ADMIN_PASSWORD})
     token = login_res.json().get("token")
+    client.cookies.clear()
     return {"Authorization": f"Bearer {token}"}
 
 def compute_payment_signature(rzp_order_id: str, rzp_payment_id: str, secret: str = None) -> str:
@@ -106,8 +114,8 @@ def test_create_order_trusted_pricing_and_paise_conversion():
         assert db_order["paymentStatus"] == "Pending"
         assert db_order["status"] == "Payment Pending"
 
-        # Also verify customer public payment-status endpoint
-        pub_status = client.get(f"/api/orders/{data['order_id']}/payment-status")
+        # Also verify customer public payment-status endpoint using rzp_order_id proof
+        pub_status = client.get(f"/api/orders/{data['order_id']}/payment-status?rzp_order_id={data['razorpay_order_id']}")
         assert pub_status.status_code == 200
         assert pub_status.json()["paymentStatus"] == "Pending"
 
@@ -306,14 +314,14 @@ def test_payment_failure_tracking_and_no_overwrite_paid():
     assert res_fail.status_code == 200
 
     # Verify status is Failed
-    status_res = client.get(f"/api/orders/{order['order_id']}/payment-status")
+    status_res = client.get(f"/api/orders/{order['order_id']}/payment-status?rzp_order_id={order['razorpay_order_id']}")
     assert status_res.status_code == 200
     assert status_res.json()["paymentStatus"] == "Failed"
 
     # Now verify the order as Paid
     valid_sig = compute_payment_signature(order["razorpay_order_id"], "pay_success_after_fail")
     with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
-         patch("app.razorpay_service.fetch_payment_details", return_value={"amount": 5040.0, "currency": "INR", "method": "upi"}):
+         patch("app.razorpay_service.fetch_payment_details", return_value={"amount": 5040.0, "currency": "INR", "status": "captured", "method": "upi"}):
         client.post("/api/orders/razorpay/verify", json={
             "order_id": order["order_id"],
             "razorpay_order_id": order["razorpay_order_id"],
@@ -324,11 +332,12 @@ def test_payment_failure_tracking_and_no_overwrite_paid():
     # A subsequent failure attempt MUST NOT overwrite Paid
     res_late_fail = client.post("/api/orders/razorpay/payment-failed", json={
         "order_id": order["order_id"],
+        "razorpay_order_id": order["razorpay_order_id"],
         "error_reason": "late_network_error"
     })
     assert res_late_fail.status_code == 200
 
-    check_res = client.get(f"/api/orders/{order['order_id']}/payment-status")
+    check_res = client.get(f"/api/orders/{order['order_id']}/payment-status?rzp_order_id={order['razorpay_order_id']}")
     assert check_res.json()["paymentStatus"] == "Paid"
 
 # =========================================================================
@@ -355,7 +364,7 @@ def test_razorpay_webhooks_flow_and_deduplication():
     uid = uuid.uuid4().hex[:8]
     event_id_unique = f"evt_wh_{uid}"
 
-    # 4. Valid payment.captured event
+    # 4. Valid payment.captured event (total = 4990 + 50 delivery = 5040.00 INR = 504000 paise)
     webhook_event = {
         "event_id": event_id_unique,
         "event": "payment.captured",
@@ -364,7 +373,7 @@ def test_razorpay_webhooks_flow_and_deduplication():
                 "entity": {
                     "id": f"pay_wh_captured_{uid}",
                     "order_id": "order_wh_1",
-                    "amount": 499000,
+                    "amount": 504000,
                     "currency": "INR",
                     "status": "captured",
                     "method": "upi",
@@ -430,5 +439,5 @@ def test_razorpay_webhooks_flow_and_deduplication():
         )
 
     # Confirm order remained Paid
-    order_doc_after = client.get(f"/api/orders/{internal_id}").json()
+    order_doc_after = client.get(f"/api/orders/{internal_id}", headers=headers).json()
     assert order_doc_after["paymentStatus"] == "Paid"

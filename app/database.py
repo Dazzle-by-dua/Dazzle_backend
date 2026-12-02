@@ -266,6 +266,7 @@ class DatabaseManager:
                         "password_hash": hash_password(init_password),
                         "name": init_name,
                         "role": "Master Administrator",
+                        "token_version": 1,
                         "created_at": now_iso
                     }
                     await self.db.admins.insert_one(admin_doc)
@@ -468,15 +469,15 @@ class DatabaseManager:
             if result.modified_count:
                 logger.info(f"Backfilled customer_email on {result.modified_count} existing orders.")
         except Exception as e:
-            logger.warning(f"Order customer_email backfill notice: {e}")
+            logger.warning(f"Order customer_email backfill notice: {_sanitize_error(e)}")
 
     async def sync_category_counts(self):
         """Recalculates product count for each category"""
-        cats = await self.db.categories.find({}).to_list(length=100)
+        cats = await self.db.categories.find({}).to_list(length=500)
         for c in cats:
-            cat_id = c["id"]
-            cnt = await self.db.products.count_documents({"category": {"$regex": f"^{cat_id}$", "$options": "i"}})
-            await self.db.categories.update_one({"id": cat_id}, {"$set": {"count": cnt}})
+            cat_id = str(c["id"])
+            cnt = await self.db.products.count_documents({"category": {"$regex": f"^{re.escape(cat_id)}$", "$options": "i"}})
+            await self.db.categories.update_one({"id": c["id"]}, {"$set": {"count": cnt}})
 
 # Singleton manager
 db_manager = DatabaseManager()
@@ -501,12 +502,12 @@ async def sync_category_counts():
 # ========================================================
 async def export_all_data() -> Dict[str, Any]:
     db = get_database()
-    prods = clean_docs(await db.products.find({}).sort("id", -1).to_list(length=1000))
-    cats = clean_docs(await db.categories.find({}).to_list(length=100))
-    revs = clean_docs(await db.reviews.find({}).sort("id", -1).to_list(length=1000))
-    coupons = clean_docs(await db.coupons.find({}).to_list(length=100))
-    combos = clean_docs(await db.combos.find({}).to_list(length=100))
-    orders = clean_docs(await db.orders.find({}).sort("created_at", -1).to_list(length=1000))
+    prods = clean_docs(await db.products.find({}).sort("id", -1).to_list(length=10000))
+    cats = clean_docs(await db.categories.find({}).to_list(length=500))
+    revs = clean_docs(await db.reviews.find({}).sort("id", -1).to_list(length=10000))
+    coupons = clean_docs(await db.coupons.find({}).to_list(length=500))
+    combos = clean_docs(await db.combos.find({}).to_list(length=500))
+    orders = clean_docs(await db.orders.find({}).sort("created_at", -1).to_list(length=10000))
 
     hp_docs = await db.homepage.find({}).to_list(length=100)
     homepage = {doc["section_key"]: doc["data"] for doc in hp_docs if "section_key" in doc and "data" in doc}
@@ -529,124 +530,167 @@ async def export_all_data() -> Dict[str, Any]:
     }
 
 async def import_all_data(data: Dict[str, Any]) -> bool:
+    if not isinstance(data, dict):
+        return False
+    allowed_top_keys = {"products", "categories", "reviews", "offers", "homepage", "orders", "settings", "navigation"}
+    if not any(k in data for k in allowed_top_keys):
+        return False
+
+    db = get_database()
+    snapshot = await export_all_data()
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     try:
-        db = get_database()
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        from app.models.schemas import HomepageConfig, StoreSettings, NavigationConfig, ProductCreate, CategoryCreate
 
-        if "products" in data and isinstance(data["products"], list):
-            await db.products.delete_many({})
+        if "products" in data:
+            if not isinstance(data["products"], list):
+                raise ValueError("Invalid products list")
+            validated_prods = []
             for p in data["products"]:
-                doc = {
-                    "id": p["id"],
-                    "name": p["name"],
-                    "price": float(p["price"]),
-                    "oldPrice": float(p["oldPrice"]) if p.get("oldPrice") is not None else None,
-                    "category": p.get("category", "all"),
-                    "rating": float(p.get("rating", 5.0)),
-                    "reviews": int(p.get("reviews", 0)),
-                    "img": p.get("img"),
-                    "badges": list(p.get("badges", [])),
-                    "inStock": bool(p.get("inStock", True)),
-                    "sku": p.get("sku"),
-                    "material": p.get("material"),
-                    "dimensions": p.get("dimensions"),
-                    "description": p.get("description"),
-                    "variants": list(p.get("variants", [])),
-                    "colorVariants": list(p.get("colorVariants", [])),
-                    "images": list(p.get("images", [])),
-                    "created_at": now_iso,
-                    "updated_at": now_iso
-                }
-                await db.products.insert_one(doc)
+                if not isinstance(p, dict) or "id" not in p or "name" not in p or "price" not in p:
+                    raise ValueError("Invalid product entry in backup")
+                validated = ProductCreate(**p).model_dump()
+                validated["created_at"] = p.get("created_at") or now_iso
+                validated["updated_at"] = now_iso
+                validated_prods.append(validated)
+            await db.products.delete_many({})
+            if validated_prods:
+                await db.products.insert_many(validated_prods)
 
-        if "categories" in data and isinstance(data["categories"], list):
+        if "categories" in data:
+            if not isinstance(data["categories"], list):
+                raise ValueError("Invalid categories list")
+            validated_cats = [CategoryCreate(**c).model_dump() for c in data["categories"]]
             await db.categories.delete_many({})
-            for c in data["categories"]:
-                await db.categories.insert_one({
-                    "id": c["id"],
-                    "name": c["name"],
-                    "count": int(c.get("count", 0)),
-                    "img": c.get("img"),
-                    "desc": c.get("desc")
-                })
+            if validated_cats:
+                await db.categories.insert_many(validated_cats)
 
-        if "reviews" in data and isinstance(data["reviews"], list):
-            await db.reviews.delete_many({})
+        if "reviews" in data:
+            if not isinstance(data["reviews"], list):
+                raise ValueError("Invalid reviews list")
+            validated_revs = []
             for r in data["reviews"]:
-                await db.reviews.insert_one({
+                if not isinstance(r, dict) or "id" not in r or "name" not in r:
+                    raise ValueError("Invalid review entry")
+                validated_revs.append({
                     "id": int(r["id"]),
-                    "name": r["name"],
-                    "rating": int(r.get("rating", 5)),
-                    "text": r.get("text", ""),
-                    "date": r.get("date", ""),
+                    "name": str(r["name"]),
+                    "rating": max(1, min(5, int(r.get("rating", 5)))),
+                    "text": str(r.get("text", "")),
+                    "date": str(r.get("date", "")),
                     "verified": bool(r.get("verified", True)),
                     "approved": bool(r.get("approved", True)),
-                    "product": r.get("product", "General"),
-                    "created_at": now_iso
+                    "product": str(r.get("product", "General")),
+                    "product_id": r.get("product_id"),
+                    "created_at": r.get("created_at") or now_iso
                 })
+            await db.reviews.delete_many({})
+            if validated_revs:
+                await db.reviews.insert_many(validated_revs)
 
-        if "offers" in data and isinstance(data["offers"], dict):
+        if "offers" in data:
+            if not isinstance(data["offers"], dict):
+                raise ValueError("Invalid offers object")
             if "coupons" in data["offers"]:
-                await db.coupons.delete_many({})
+                if not isinstance(data["offers"]["coupons"], list):
+                    raise ValueError("Invalid coupons list")
+                validated_coupons = []
                 for cp in data["offers"]["coupons"]:
-                    await db.coupons.insert_one({
-                        "id": cp["id"],
-                        "code": cp["code"].upper(),
-                        "title": cp["title"],
+                    validated_coupons.append({
+                        "id": str(cp["id"]),
+                        "code": str(cp["code"]).upper(),
+                        "title": str(cp["title"]),
                         "discount": float(cp["discount"]),
                         "type": cp.get("type", "percent"),
                         "minOrder": float(cp.get("minOrder", 0)),
+                        "maxDiscount": float(cp["maxDiscount"]) if cp.get("maxDiscount") is not None else None,
                         "expiry": cp.get("expiry", "2026-12-31"),
+                        "validFrom": cp.get("validFrom"),
+                        "usageLimit": int(cp["usageLimit"]) if cp.get("usageLimit") is not None else None,
+                        "usedCount": int(cp.get("usedCount", 0) or 0),
+                        "applicableCategories": list(cp.get("applicableCategories") or []),
+                        "applicableProducts": list(cp.get("applicableProducts") or []),
                         "desc": cp.get("desc"),
                         "badge": cp.get("badge"),
                         "active": bool(cp.get("active", True))
                     })
+                await db.coupons.delete_many({})
+                if validated_coupons:
+                    await db.coupons.insert_many(validated_coupons)
             if "combos" in data["offers"]:
-                await db.combos.delete_many({})
+                if not isinstance(data["offers"]["combos"], list):
+                    raise ValueError("Invalid combos list")
+                validated_combos = []
                 for cb in data["offers"]["combos"]:
-                    await db.combos.insert_one({
-                        "id": cb["id"],
-                        "name": cb["name"],
-                        "discount": cb["discount"],
+                    validated_combos.append({
+                        "id": str(cb["id"]),
+                        "name": str(cb["name"]),
+                        "discount": str(cb["discount"]),
                         "price": float(cb["price"]),
                         "oldPrice": float(cb["oldPrice"]),
                         "items": list(cb.get("items", [])),
                         "images": list(cb.get("images", []))
                     })
+                await db.combos.delete_many({})
+                if validated_combos:
+                    await db.combos.insert_many(validated_combos)
 
-        if "homepage" in data and isinstance(data["homepage"], dict):
+        if "homepage" in data:
+            if not isinstance(data["homepage"], dict):
+                raise ValueError("Invalid homepage object")
+            hp_validated = HomepageConfig(**data["homepage"]).model_dump(exclude_none=True)
             await db.homepage.delete_many({})
-            for k, v in data["homepage"].items():
+            for k, v in hp_validated.items():
                 await db.homepage.update_one({"section_key": k}, {"$set": {"section_key": k, "data": v}}, upsert=True)
 
-        if "orders" in data and isinstance(data["orders"], list):
-            await db.orders.delete_many({})
+        if "orders" in data:
+            if not isinstance(data["orders"], list):
+                raise ValueError("Invalid orders list")
+            validated_orders = []
             for o in data["orders"]:
-                await db.orders.insert_one({
-                    "id": o["id"],
-                    "customer": o["customer"],
-                    "email": o["email"],
-                    "phone": o.get("phone", ""),
-                    "date": o.get("date", ""),
-                    "total": float(o["total"]),
-                    "status": o.get("status", "Processing"),
-                    "paymentMethod": o.get("paymentMethod", "Cash on Delivery"),
-                    "address": o.get("address", ""),
-                    "items": list(o.get("items", [])),
-                    "created_at": now_iso,
-                    "updated_at": now_iso
-                })
+                if not isinstance(o, dict) or "id" not in o or "customer" not in o or "email" not in o:
+                    raise ValueError("Invalid order entry")
+                doc_o = {k: v for k, v in o.items() if k != "_id"}
+                doc_o["total"] = float(o["total"])
+                doc_o["status"] = o.get("status", "Processing")
+                doc_o["paymentMethod"] = o.get("paymentMethod", "Cash on Delivery")
+                doc_o["paymentStatus"] = o.get("paymentStatus", "Pending")
+                doc_o["created_at"] = o.get("created_at") or now_iso
+                doc_o["updated_at"] = now_iso
+                validated_orders.append(doc_o)
+            await db.orders.delete_many({})
+            if validated_orders:
+                await db.orders.insert_many(validated_orders)
 
-        if "settings" in data and isinstance(data["settings"], dict):
-            await db.settings.update_one({"key": "main"}, {"$set": {"key": "main", "data": data["settings"]}}, upsert=True)
+        if "settings" in data:
+            if not isinstance(data["settings"], dict):
+                raise ValueError("Invalid settings object")
+            settings_clean = StoreSettings(**data["settings"]).model_dump()
+            await db.settings.update_one({"key": "main"}, {"$set": {"key": "main", "data": settings_clean}}, upsert=True)
 
-        if "navigation" in data and isinstance(data["navigation"], dict):
-            await db.navigation.update_one({"key": "main"}, {"$set": {"key": "main", "data": data["navigation"]}}, upsert=True)
+        if "navigation" in data:
+            if not isinstance(data["navigation"], dict):
+                raise ValueError("Invalid navigation object")
+            nav_clean = NavigationConfig(**data["navigation"]).model_dump()
+            await db.navigation.update_one({"key": "main"}, {"$set": {"key": "main", "data": nav_clean}}, upsert=True)
 
         await db_manager.sync_category_counts()
         return True
     except Exception as e:
-        logger.error(f"MongoDB import error: {e}")
+        logger.error(f"MongoDB import error (rolling back to pre-import snapshot): {_sanitize_error(e)}")
+        try:
+            # Rollback best-effort to avoid partial wipe
+            if snapshot.get("products"):
+                await db.products.delete_many({})
+                await db.products.insert_many([{k: v for k, v in x.items() if k != "_id"} for x in snapshot["products"]])
+            if snapshot.get("categories"):
+                await db.categories.delete_many({})
+                await db.categories.insert_many([{k: v for k, v in x.items() if k != "_id"} for x in snapshot["categories"]])
+            if snapshot.get("orders"):
+                await db.orders.delete_many({})
+                await db.orders.insert_many([{k: v for k, v in x.items() if k != "_id"} for x in snapshot["orders"]])
+        except Exception as rb_err:
+            logger.error(f"Rollback notice: {_sanitize_error(rb_err)}")
         return False
 
 async def reset_all_data():

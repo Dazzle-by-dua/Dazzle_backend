@@ -26,12 +26,13 @@ _cloudinary_state: Dict[str, Any] = {
 }
 
 def _sanitize_cloudinary_error(msg: Any) -> str:
-    """Mask any API secrets, passwords, or credentials from error messages."""
+    """Mask any API secrets, keys, passwords, or credentials from error messages."""
     text = str(msg)
     if CLOUDINARY_API_SECRET and CLOUDINARY_API_SECRET in text:
         text = text.replace(CLOUDINARY_API_SECRET, "[REDACTED]")
-    # Mask any cloudinary:// API secret pattern: cloudinary://key:secret@cloud
-    text = re.sub(r'cloudinary://([^:]+):([^@]+)@', r'cloudinary://\1:***@', text)
+    if CLOUDINARY_API_KEY and CLOUDINARY_API_KEY in text:
+        text = text.replace(CLOUDINARY_API_KEY, "[REDACTED]")
+    text = re.sub(r'cloudinary://([^:]+):([^@]+)@', r'cloudinary://***:***@', text)
     return text
 
 def is_cloudinary_configured() -> bool:
@@ -177,7 +178,7 @@ async def upload_image_to_cloudinary(
         logger.error(f"Cloudinary upload failed: {safe_err}")
         raise HTTPException(
             status_code=502,
-            detail=f"Cloudinary upload failed: {safe_err}"
+            detail="Image storage upload failed. Please try again."
         )
 
 async def delete_image_from_cloudinary(public_id: str) -> Dict[str, Any]:
@@ -198,5 +199,5 @@ async def delete_image_from_cloudinary(public_id: str) -> Dict[str, Any]:
         logger.error(f"Cloudinary deletion failed for {public_id}: {safe_err}")
         raise HTTPException(
             status_code=502,
-            detail=f"Cloudinary deletion failed: {safe_err}"
+            detail="Image storage deletion failed. Please try again."
         )

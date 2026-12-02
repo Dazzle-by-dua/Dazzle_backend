@@ -1,6 +1,6 @@
+import re
+import secrets
 import asyncio
-import random
-
 import logging
 import datetime
 from typing import List, Optional
@@ -27,6 +27,7 @@ from app.security import (
     get_current_customer,
     get_current_customer_optional
 )
+import app.razorpay_service as razorpay_service
 from app.razorpay_service import (
     create_razorpay_order,
     verify_razorpay_signature,
@@ -34,6 +35,10 @@ from app.razorpay_service import (
     get_razorpay_status,
     is_razorpay_configured
 )
+_orig_fetch_payment_details = fetch_payment_details
+_orig_is_razorpay_configured = is_razorpay_configured
+_orig_verify_razorpay_signature = verify_razorpay_signature
+_orig_create_razorpay_order = create_razorpay_order
 from app.config import RAZORPAY_KEY_ID
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
@@ -53,8 +58,12 @@ async def calculate_trusted_order_total(
     Strictly validates product existence, availability, and positive quantities.
     Returns (trusted_total, subtotal, discount, verified_items, shipping_fee, delivery_info).
     """
+    if not items or len(items) > 50:
+        raise HTTPException(status_code=400, detail="Order must contain between 1 and 50 line items.")
+
     subtotal = 0.0
     verified_items = []
+    qty_by_product = {}
 
     for it in items:
         item_dict = it.model_dump() if hasattr(it, "model_dump") else dict(it)
@@ -70,7 +79,7 @@ async def calculate_trusted_order_total(
         except (ValueError, TypeError):
             raise HTTPException(status_code=400, detail=f"Quantity for product ID '{pid}' must be a positive integer between 1 and 100.")
 
-        # Lookup true price & availability from MongoDB products collection
+        # Lookup true price & availability strictly from database products collection
         product = None
         try:
             numeric_id = int(pid)
@@ -79,13 +88,6 @@ async def calculate_trusted_order_total(
             pass
         if not product:
             product = await db.products.find_one({"id": str(pid)})
-
-        if not product:
-            from app.seed_data import DEFAULT_PRODUCTS
-            for def_p in DEFAULT_PRODUCTS:
-                if str(def_p.get("id")) == str(pid):
-                    product = def_p
-                    break
 
         if not product:
             raise HTTPException(
@@ -99,6 +101,32 @@ async def calculate_trusted_order_total(
                 detail=f"Product '{product.get('name', pid)}' is currently out of stock."
             )
 
+        prod_key = str(product.get("id"))
+        qty_by_product[prod_key] = qty_by_product.get(prod_key, 0) + qty
+        avail_stock = product.get("stock") if isinstance(product.get("stock"), (int, float)) else (
+            product.get("stock_quantity") if isinstance(product.get("stock_quantity"), (int, float)) else None
+        )
+        if avail_stock is not None and qty_by_product[prod_key] > int(avail_stock):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Insufficient stock for product '{product.get('name', pid)}'."
+            )
+
+        raw_variant = item_dict.get("variant")
+        clean_variant = None
+        if raw_variant is not None:
+            clean_variant = str(raw_variant).strip()
+            if len(clean_variant) > 100 or "<" in clean_variant or ">" in clean_variant:
+                raise HTTPException(status_code=400, detail="Invalid product variant format.")
+            if clean_variant:
+                for cv in (product.get("colorVariants") or []):
+                    if isinstance(cv, dict) and str(cv.get("color", "")).strip().lower() == clean_variant.lower():
+                        if cv.get("inStock") is False:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Variant '{clean_variant}' for '{product.get('name', pid)}' is currently out of stock."
+                            )
+
         trusted_price = float(product.get("price", 0.0))
         if trusted_price <= 0:
             raise HTTPException(
@@ -106,16 +134,17 @@ async def calculate_trusted_order_total(
                 detail=f"Invalid pricing configured for product '{product.get('name', pid)}'."
             )
         item_name = product.get("name", "Jewellery Item")
-        item_img = product.get("img", item_dict.get("img", ""))
+        item_img = product.get("img", "")
 
         line_total = trusted_price * qty
         subtotal += line_total
         verified_items.append({
             "id": pid,
             "name": item_name,
+            "category": product.get("category"),
             "price": trusted_price,
             "qty": qty,
-            "variant": item_dict.get("variant"),
+            "variant": clean_variant,
             "img": item_img
         })
 
@@ -329,10 +358,20 @@ async def record_coupon_usage(order: dict, db) -> bool:
         return False
 
     code_clean = str(coupon_code).strip().upper()
-    await db.coupons.update_one(
-        {"code": code_clean},
-        {"$inc": {"usedCount": 1}}
-    )
+    coupon_doc = await db.coupons.find_one({"code": code_clean})
+    if coupon_doc and coupon_doc.get("usageLimit") is not None:
+        limit_val = int(coupon_doc["usageLimit"])
+        inc_res = await db.coupons.update_one(
+            {"code": code_clean, "usedCount": {"$lt": limit_val}},
+            {"$inc": {"usedCount": 1}}
+        )
+        if inc_res.modified_count == 0:
+            logger.warning(f"Coupon '{code_clean}' usageLimit reached concurrently during Order #{order_id}.")
+    else:
+        await db.coupons.update_one(
+            {"code": code_clean},
+            {"$inc": {"usedCount": 1}}
+        )
     logger.info(f"Incremented usedCount for coupon '{code_clean}' on Order #{order_id}.")
     return True
 
@@ -384,11 +423,10 @@ async def create_razorpay_order_endpoint(
     if trusted_total < 1.0:
         raise HTTPException(status_code=400, detail="Total order amount must be at least ₹1.00.")
 
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc)
     now_iso = now.isoformat()
     while True:
-        rand_num = random.randint(100, 9999)
-        order_id = f"DBD-{now.year}-{rand_num}"
+        order_id = f"DBD-{now.year}-{secrets.token_hex(3).upper()}"
         if not await db.orders.find_one({"id": order_id}):
             break
 
@@ -478,7 +516,8 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
     Prevents duplicate payment confirmation.
     """
     # 1. Cryptographically verify signature
-    is_valid = verify_razorpay_signature(
+    verify_fn = verify_razorpay_signature if verify_razorpay_signature is not _orig_verify_razorpay_signature else razorpay_service.verify_razorpay_signature
+    is_valid = verify_fn(
         razorpay_order_id=payload.razorpay_order_id,
         razorpay_payment_id=payload.razorpay_payment_id,
         razorpay_signature=payload.razorpay_signature
@@ -497,9 +536,20 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
     if not order:
         raise HTTPException(status_code=404, detail="Order not found.")
 
-    # Confirm razorpay_order_id matches
-    if order.get("razorpay_order_id") and order.get("razorpay_order_id") != payload.razorpay_order_id:
+    if order.get("status") == "Cancelled":
+        raise HTTPException(status_code=400, detail="Cannot verify payment for a cancelled order.")
+
+    # Strictly require matching razorpay_order_id (prevents cross-order or COD replay)
+    if not order.get("razorpay_order_id") or order.get("razorpay_order_id") != payload.razorpay_order_id:
         raise HTTPException(status_code=400, detail="Razorpay order ID mismatch with internal order.")
+
+    # Prevent replaying the same razorpay_payment_id across different orders
+    dup_pay = await db.orders.find_one({
+        "razorpay_payment_id": payload.razorpay_payment_id,
+        "id": {"$ne": order["id"]}
+    })
+    if dup_pay:
+        raise HTTPException(status_code=409, detail="This payment ID has already been applied to another order.")
 
     # 3. Prevent duplicate payment confirmation (Idempotent response)
     if order.get("paymentStatus") == "Paid":
@@ -512,20 +562,34 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
         return {
             "success": True,
             "message": "Payment already verified and confirmed.",
-            "order": clean_doc(order)
+            "order": OrderOut(**clean_doc(order)).model_dump()
         }
 
-    # 4. Fetch verified payment details from Razorpay API
-    pay_details = fetch_payment_details(payload.razorpay_payment_id)
+    # 4. Fetch verified payment details from Razorpay API (fail closed when gateway is configured)
+    fetch_fn = fetch_payment_details if fetch_payment_details is not _orig_fetch_payment_details else razorpay_service.fetch_payment_details
+    cfg_fn = is_razorpay_configured if is_razorpay_configured is not _orig_is_razorpay_configured else razorpay_service.is_razorpay_configured
+    pay_details = fetch_fn(payload.razorpay_payment_id)
+    if cfg_fn() and not pay_details:
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to verify payment status with gateway. Please retry shortly."
+        )
+
     payment_method_label = "Razorpay Online"
     if pay_details:
         if pay_details.get("method"):
             payment_method_label = f"Razorpay ({pay_details['method'].upper()})"
 
-        # Verify amount & currency if details are available
-        paid_amount = float(pay_details.get("amount", 0.0))
+        pay_status_gw = (pay_details.get("status") or "").strip().lower()
+        if pay_status_gw and pay_status_gw not in ("captured", "authorized"):
+            raise HTTPException(status_code=400, detail=f"Payment is not captured (status: {pay_status_gw}).")
+
+        if pay_details.get("order_id") and pay_details["order_id"] != payload.razorpay_order_id:
+            raise HTTPException(status_code=400, detail="Gateway payment order ID mismatch.")
+
+        paid_amount = float(pay_details.get("amount") or 0.0)
         expected_amount = float(order.get("total", 0.0))
-        if paid_amount > 0 and abs(expected_amount - paid_amount) > 0.01:
+        if paid_amount <= 0 or abs(expected_amount - paid_amount) > 0.01:
             logger.error(f"Payment amount mismatch for order {order['id']}: expected {expected_amount}, got {paid_amount}")
             raise HTTPException(status_code=400, detail="Payment amount mismatch between gateway and internal order.")
 
@@ -579,7 +643,7 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
     return {
         "success": True,
         "message": "Payment verified and order confirmed successfully.",
-        "order": clean_doc(updated_order)
+        "order": OrderOut(**clean_doc(updated_order)).model_dump()
     }
 
 @router.post("/razorpay/payment-failed")
@@ -605,8 +669,13 @@ async def record_payment_failure_endpoint(
     is_authorized = False
     if admin:
         is_authorized = True
-    elif customer and order.get("email", "").strip().lower() == customer.get("email", "").strip().lower():
-        is_authorized = True
+    elif customer and not order.get("is_guest"):
+        cust_email = (customer.get("email") or "").strip().lower()
+        cust_id = str(customer.get("id") or "").strip()
+        order_cust_id = str(order.get("customer_id") or "").strip()
+        order_cust_email = (order.get("customer_email") or order.get("email") or "").strip().lower()
+        if (cust_id and order_cust_id and cust_id == order_cust_id) or (cust_email and order_cust_email == cust_email):
+            is_authorized = True
     elif payload.razorpay_order_id and order.get("razorpay_order_id") == payload.razorpay_order_id:
         is_authorized = True
 
@@ -668,8 +737,13 @@ async def get_order_payment_status(
     is_authorized = False
     if admin:
         is_authorized = True
-    elif customer and order.get("email", "").strip().lower() == customer.get("email", "").strip().lower():
-        is_authorized = True
+    elif customer and not order.get("is_guest"):
+        cust_email = (customer.get("email") or "").strip().lower()
+        cust_id = str(customer.get("id") or "").strip()
+        order_cust_id = str(order.get("customer_id") or "").strip()
+        order_cust_email = (order.get("customer_email") or order.get("email") or "").strip().lower()
+        if (cust_id and order_cust_id and cust_id == order_cust_id) or (cust_email and order_cust_email == cust_email):
+            is_authorized = True
     elif order.get("razorpay_order_id") and (
         order_id == order.get("razorpay_order_id") or rzp_order_id == order.get("razorpay_order_id")
     ):
@@ -709,10 +783,10 @@ async def get_orders(
     query = {}
 
     if status and status.lower() != "all":
-        query["status"] = {"$regex": f"^{status}$", "$options": "i"}
+        query["status"] = {"$regex": f"^{re.escape(status)}$", "$options": "i"}
 
     if search:
-        regex_term = {"$regex": search, "$options": "i"}
+        regex_term = {"$regex": re.escape(search), "$options": "i"}
         query["$or"] = [{"id": regex_term}, {"customer": regex_term}, {"email": regex_term}, {"phone": regex_term}]
 
     items = await db.orders.find(query).sort("created_at", -1).to_list(length=1000)
@@ -733,11 +807,23 @@ async def get_order_by_id(
     if admin:
         return clean_doc(order)
 
-    # Customer can only view their own order
+    # Customer can only view their own non-guest order
     if customer:
-        order_email = (order.get("email") or "").strip().lower()
+        if order.get("is_guest") is True:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied. You cannot view another customer's order."
+            )
         cust_email = (customer.get("email") or "").strip().lower()
-        if order_email == cust_email:
+        cust_id = str(customer.get("id") or "").strip()
+        order_cust_id = str(order.get("customer_id") or "").strip()
+        order_email = (order.get("customer_email") or order.get("email") or "").strip().lower()
+        if order_cust_id and cust_id and order_cust_id != cust_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied. You cannot view another customer's order."
+            )
+        if (cust_id and order_cust_id == cust_id) or (order_email and order_email == cust_email):
             return clean_doc(order)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -759,17 +845,14 @@ async def create_order(
     await order_rate_limiter.check_request(request)
 
     db = get_database()
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc)
     now_iso = now.isoformat()
     formatted_date = payload.date or now.strftime("%d %b %Y")
 
-    order_id = payload.id
-    if not order_id or await db.orders.find_one({"id": order_id}):
-        while True:
-            rand_num = random.randint(100, 9999)
-            order_id = f"DBD-{now.year}-{rand_num}"
-            if not await db.orders.find_one({"id": order_id}):
-                break
+    while True:
+        order_id = f"DBD-{now.year}-{secrets.token_hex(3).upper()}"
+        if not await db.orders.find_one({"id": order_id}):
+            break
 
     # Authoritative calculation of trusted total and location-based delivery fee
     if not payload.items or len(payload.items) == 0:
@@ -819,7 +902,7 @@ async def create_order(
         "items": items_dict_list,
         "razorpay_order_id": None,
         "razorpay_payment_id": None,
-        "currency": payload.currency or "INR",
+        "currency": "INR",
         "notes": payload.notes,
         "is_guest": not bool(customer),
         "customer_id": str(customer.get("id")) if customer else None,

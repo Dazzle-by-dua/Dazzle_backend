@@ -8,14 +8,12 @@ router = APIRouter(prefix="/api/categories", tags=["Categories"])
 
 @router.get("", response_model=List[CategoryOut])
 async def get_categories():
-    await sync_category_counts()
     db = get_database()
-    cats = await db.categories.find({}).to_list(length=100)
+    cats = await db.categories.find({}).to_list(length=500)
     return clean_docs(cats)
 
 @router.get("/{cat_id}", response_model=CategoryOut)
 async def get_category_by_id(cat_id: str):
-    await sync_category_counts()
     db = get_database()
     cat = await db.categories.find_one({"id": cat_id})
     if not cat:

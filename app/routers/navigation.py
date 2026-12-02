@@ -6,6 +6,8 @@ from app.seed_data import DEFAULT_NAVIGATION
 
 router = APIRouter(prefix="/api/navigation", tags=["Navigation Menus"])
 
+ALLOWED_NAV_SECTIONS = {"header", "footerQuick", "footerCare", "footer_quick", "footer_care"}
+
 @router.get("", response_model=NavigationConfig)
 async def get_navigation():
     db = get_database()
@@ -27,6 +29,8 @@ async def update_navigation(payload: NavigationConfig, admin: dict = Depends(get
 
 @router.post("/{section}")
 async def add_nav_item(section: str, item: NavItem, admin: dict = Depends(get_current_admin)):
+    if section not in ALLOWED_NAV_SECTIONS:
+        raise HTTPException(status_code=400, detail="Invalid navigation section.")
     db = get_database()
     row = await db.navigation.find_one({"key": "main"})
     nav_data = row["data"] if row and "data" in row else DEFAULT_NAVIGATION.copy()
@@ -40,6 +44,8 @@ async def add_nav_item(section: str, item: NavItem, admin: dict = Depends(get_cu
 
 @router.delete("/{section}/{index}")
 async def delete_nav_item(section: str, index: int, admin: dict = Depends(get_current_admin)):
+    if section not in ALLOWED_NAV_SECTIONS:
+        raise HTTPException(status_code=400, detail="Invalid navigation section.")
     db = get_database()
     row = await db.navigation.find_one({"key": "main"})
     nav_data = row["data"] if row and "data" in row else DEFAULT_NAVIGATION.copy()

@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Depends, status
 from app.database import get_database, clean_doc, clean_docs
 from app.models.schemas import (
     ReviewOut,
+    PublicReviewOut,
     ReviewCreate,
     ReviewUpdate,
     ReviewStatusUpdate,
@@ -164,8 +165,6 @@ async def check_customer_review_eligibility(
         cust_match.append({"customer_email": {"$regex": f"^\\s*{re.escape(cust_email)}\\s*$", "$options": "i"}})
     if cust_id:
         cust_match.append({"customer_id": cust_id})
-    if cust_name:
-        cust_match.append({"name": {"$regex": f"^\\s*{re.escape(cust_name)}\\s*$", "$options": "i"}})
 
     prod_match = []
     if prod_id is not None:
@@ -189,12 +188,13 @@ async def check_customer_review_eligibility(
         }
         existing_rev = await db.reviews.find_one(dup_query)
         if existing_rev:
+            safe_existing = PublicReviewOut(**clean_doc(existing_rev)).model_dump()
             return (
                 False,
                 "already_reviewed",
                 "You have already submitted a review for this product. You can edit your existing review.",
                 prod,
-                clean_doc(existing_rev)
+                safe_existing
             )
 
     # 3. Check Orders
@@ -367,7 +367,7 @@ async def check_review_eligibility_endpoint(
     )
 
 
-@router.get("", response_model=List[ReviewOut])
+@router.get("")
 async def get_reviews(
     approved_only: Optional[bool] = Query(None),
     product: Optional[str] = Query(None),
@@ -376,17 +376,16 @@ async def get_reviews(
 ):
     """
     Retrieve reviews.
-    Public storefront callers only receive approved reviews.
-    Authenticated admins can view all reviews or filter by approval status.
+    Public storefront callers only receive approved reviews without customer PII (customer_email, customer_id, order_id).
+    Authenticated admins can view all reviews and moderation metadata.
     """
     db = get_database()
     query = {}
 
-    # Storefront viewers only see approved reviews
     if not admin or approved_only is True:
         query["approved"] = True
     elif approved_only is False:
-        pass  # Admin explicitly requested unapproved/all
+        pass
 
     if product_id:
         try:
@@ -397,8 +396,10 @@ async def get_reviews(
     elif product and product.lower() != "all":
         query["product"] = {"$regex": f"^{re.escape(product)}$", "$options": "i"}
 
-    items = await db.reviews.find(query).sort("id", -1).to_list(length=1000)
-    return clean_docs(items)
+    items = clean_docs(await db.reviews.find(query).sort("id", -1).to_list(length=1000))
+    if admin:
+        return [ReviewOut(**r).model_dump() for r in items]
+    return [PublicReviewOut(**r).model_dump() for r in items]
 
 
 @router.post("", response_model=ReviewOut, status_code=201)
@@ -564,22 +565,15 @@ async def update_review(
     if customer and not admin:
         cust_email = (customer.get("email") or "").strip().lower()
         cust_id = str(customer.get("id") or "").strip()
-        cust_name = (customer.get("name") or "").strip().lower()
 
         rev_email = str(existing.get("customer_email") or "").strip().lower()
         rev_id = str(existing.get("customer_id") or "").strip()
-        rev_name = str(existing.get("name") or "").strip().lower()
 
         is_owner = False
         if rev_email and cust_email and rev_email == cust_email:
             is_owner = True
         elif rev_id and cust_id and rev_id == cust_id:
             is_owner = True
-        elif rev_name and cust_name and rev_name == cust_name:
-            is_owner = True
-        elif not rev_email and not rev_id:
-            if cust_name and rev_name and (cust_name in rev_name or rev_name in cust_name):
-                is_owner = True
 
         if not is_owner:
             raise HTTPException(
@@ -590,7 +584,7 @@ async def update_review(
         update_data = {
             "date": formatted_date,
             "updated_at": now_iso,
-            "approved": True
+            "approved": bool(existing.get("approved", True))
         }
         if payload.rating is not None:
             update_data["rating"] = max(1, min(5, int(payload.rating)))
@@ -601,11 +595,6 @@ async def update_review(
         if payload.name:
             update_data["name"] = payload.name.strip()
 
-        if not existing.get("customer_email") and customer.get("email"):
-            update_data["customer_email"] = customer.get("email")
-        if not existing.get("customer_id") and customer.get("id"):
-            update_data["customer_id"] = str(customer.get("id"))
-
         await db.reviews.update_one({"id": review_id}, {"$set": update_data})
         updated = await db.reviews.find_one({"id": review_id})
         await recalculate_product_rating(db, product_id=existing.get("product_id"), product_name=existing.get("product"))
@@ -613,8 +602,12 @@ async def update_review(
             await recalculate_product_rating(db, product_id=updated.get("product_id"), product_name=updated.get("product"))
         return clean_doc(updated)
 
-    # Admin update
-    update_data = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    # Admin update (prevent mass assignment of immutable/ownership fields)
+    disallowed_fields = {"id", "customer_id", "customer_email"}
+    update_data = {
+        k: v for k, v in payload.model_dump(exclude_unset=True).items()
+        if v is not None and k not in disallowed_fields
+    }
     if "rating" in update_data:
         update_data["rating"] = max(1, min(5, int(update_data["rating"])))
     update_data["updated_at"] = now_iso

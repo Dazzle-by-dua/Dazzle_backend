@@ -306,16 +306,14 @@ def calculate_delivery_charge(
     clean_state = _clean_str(state)
     clean_addr = _clean_str(address)
 
-    # 1. Foreign country / international check
+    # 1. Foreign country / international check (never allow 'india' substring to bypass foreign country names)
     full_text = f"{clean_city} {clean_state} {clean_addr}"
-    words = set(re.findall(r"\b[a-z\s]+\b", full_text))
     for fc in FOREIGN_COUNTRIES:
         if re.search(r"\b" + re.escape(fc) + r"\b", full_text):
-            if "india" not in full_text:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"We currently only deliver within India. Location referencing '{fc.title()}' is not supported."
-                )
+            raise HTTPException(
+                status_code=400,
+                detail=f"We currently only deliver within India. Location referencing '{fc.title()}' is not supported."
+            )
 
     # 2. Extract city/state if missing from freeform address
     if not clean_city or not clean_state:
@@ -325,8 +323,23 @@ def calculate_delivery_charge(
         if not clean_state and extracted_state:
             clean_state = _clean_str(extracted_state)
 
-    # 3. If city was provided as Hyderabad / Secunderabad and state was omitted or ambiguous
+    # 3. Resolve State against recognized Indian States & UTs first (prevents city='Hyderabad' overriding state='Maharashtra')
+    canonical_state = None
+    if clean_state:
+        canonical_state = INDIAN_STATES_MAP.get(clean_state)
+        if not canonical_state and len(clean_state) >= 4:
+            for alias, canon in INDIAN_STATES_MAP.items():
+                if len(alias) >= 4 and (alias in clean_state or clean_state in alias):
+                    canonical_state = canon
+                    break
+
+    # 4. If city is Hyderabad / Secunderabad and state was omitted or matches Telangana
     if clean_city in HYDERABAD_ALIASES:
+        if canonical_state and canonical_state != "Telangana":
+            raise HTTPException(
+                status_code=400,
+                detail=f"City '{city}' does not belong to state '{canonical_state}'. Please provide matching city and state."
+            )
         canonical_state = "Telangana"
         return {
             "delivery_fee": DELIVERY_FEE_HYDERABAD,
@@ -335,18 +348,6 @@ def calculate_delivery_charge(
             "state": canonical_state,
             "description": f"Hyderabad (₹{int(DELIVERY_FEE_HYDERABAD)})"
         }
-
-    # 4. Resolve State against recognized Indian States & UTs
-    canonical_state = None
-    if clean_state:
-        # Direct lookup or alias
-        canonical_state = INDIAN_STATES_MAP.get(clean_state)
-        if not canonical_state:
-            # Try partial substring match on state
-            for alias, canon in INDIAN_STATES_MAP.items():
-                if alias in clean_state or clean_state in alias:
-                    canonical_state = canon
-                    break
 
     # If state still unknown, check if city is a known Indian city
     if not canonical_state and clean_city:

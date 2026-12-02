@@ -1,8 +1,9 @@
 import random
 import datetime
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from app.database import get_database, clean_doc, clean_docs
+from app.rate_limiter import RateLimiter
 from app.models.schemas import (
     OffersOut,
     CouponOut,
@@ -14,71 +15,72 @@ from app.models.schemas import (
     ValidateCouponRequest,
     ValidateCouponResponse
 )
-from app.security import get_current_admin
+from app.security import get_current_admin, get_current_admin_optional
 
 router = APIRouter(prefix="/api/offers", tags=["Offers & Combos"])
+coupon_validate_limiter = RateLimiter(max_requests=30, window_seconds=600, key_prefix="coupon_validate")
 
 @router.get("", response_model=OffersOut)
-async def get_all_offers():
+async def get_all_offers(admin: Optional[dict] = Depends(get_current_admin_optional)):
     db = get_database()
-    coupons = await db.coupons.find({}).to_list(length=100)
-    combos = await db.combos.find({}).to_list(length=100)
+    coupon_query = {} if admin else {"active": True}
+    coupons = await db.coupons.find(coupon_query).to_list(length=200)
+    combos = await db.combos.find({}).to_list(length=200)
     return {"coupons": clean_docs(coupons), "combos": clean_docs(combos)}
 
 @router.put("", response_model=OffersOut)
-async def update_all_offers(payload: dict, admin: dict = Depends(get_current_admin)):
+async def update_all_offers(payload: OffersOut, admin: dict = Depends(get_current_admin)):
     db = get_database()
-    coupons = payload.get("coupons", [])
-    combos = payload.get("combos", [])
+    coupons = [CouponCreate(**c.model_dump()).model_dump() for c in payload.coupons]
+    combos = [ComboCreate(**cb.model_dump()).model_dump() for cb in payload.combos]
     if coupons:
         await db.coupons.delete_many({})
-        for c in coupons:
-            c_doc = {k: v for k, v in c.items() if k != "_id"}
-            await db.coupons.insert_one(c_doc)
+        await db.coupons.insert_many(coupons)
     if combos:
         await db.combos.delete_many({})
-        for cb in combos:
-            cb_doc = {k: v for k, v in cb.items() if k != "_id"}
-            await db.combos.insert_one(cb_doc)
-    fresh_coupons = await db.coupons.find({}).to_list(100)
-    fresh_combos = await db.combos.find({}).to_list(100)
+        await db.combos.insert_many(combos)
+    fresh_coupons = await db.coupons.find({}).to_list(200)
+    fresh_combos = await db.combos.find({}).to_list(200)
     return {"coupons": clean_docs(fresh_coupons), "combos": clean_docs(fresh_combos)}
 
 
 def is_coupon_expired(expiry_str: Optional[str]) -> bool:
-    """Check if coupon expiry date is in the past."""
+    """Check if coupon expiry date is in the past (fail closed on malformed dates)."""
     if not expiry_str or not str(expiry_str).strip():
         return False
     try:
         s = str(expiry_str).strip()[:10]
         exp_date = datetime.date.fromisoformat(s)
-        return exp_date < datetime.date.today()
+        return exp_date < datetime.datetime.now(datetime.timezone.utc).date()
     except Exception:
-        return False
+        return True
 
 
 def is_coupon_not_yet_active(valid_from_str: Optional[str]) -> bool:
-    """Check if coupon start date is in the future."""
+    """Check if coupon start date is in the future (fail closed on malformed dates)."""
     if not valid_from_str or not str(valid_from_str).strip():
         return False
     try:
         s = str(valid_from_str).strip()[:10]
         vf_date = datetime.date.fromisoformat(s)
-        return vf_date > datetime.date.today()
+        return vf_date > datetime.datetime.now(datetime.timezone.utc).date()
     except Exception:
-        return False
+        return True
 
 
 # Coupons Endpoints
 @router.get("/coupons", response_model=List[CouponOut])
-async def get_coupons(active_only: bool = Query(False)):
+async def get_coupons(
+    active_only: bool = Query(False),
+    admin: Optional[dict] = Depends(get_current_admin_optional)
+):
     db = get_database()
-    query = {"active": True} if active_only else {}
-    coupons = await db.coupons.find(query).to_list(length=100)
+    query = {"active": True} if (active_only or not admin) else {}
+    coupons = await db.coupons.find(query).to_list(length=200)
     if not coupons:
         from app.seed_data import DEFAULT_OFFERS
         defaults = DEFAULT_OFFERS.get("coupons", [])
-        if active_only:
+        if active_only or not admin:
             defaults = [c for c in defaults if c.get("active", True)]
         return defaults
     return clean_docs(coupons)
@@ -180,7 +182,8 @@ async def delete_coupon(coupon_id: str, admin: dict = Depends(get_current_admin)
 
 
 @router.post("/coupons/validate", response_model=ValidateCouponResponse)
-async def validate_coupon(payload: ValidateCouponRequest):
+async def validate_coupon(payload: ValidateCouponRequest, request: Request):
+    await coupon_validate_limiter.check_request(request)
     code_clean = (payload.code or "").strip().upper()
     db = get_database()
     row = await db.coupons.find_one({"code": code_clean})

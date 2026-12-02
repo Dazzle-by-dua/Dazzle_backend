@@ -76,15 +76,19 @@ def test_admin_auth_success_and_failure():
     assert res_me.status_code == 200
     assert res_me.json()["email"] == TEST_ADMIN_EMAIL
 
-    # Logout (from legitimate frontend origin)
-    res_logout = client.post("/api/auth/logout", headers={"Origin": "https://dazzlebydua.com"})
+    # Logout (from legitimate frontend origin with matching double-submit X-CSRF-Token)
+    res_logout = client.post(
+        "/api/auth/logout",
+        headers={"Origin": "https://dazzlebydua.com", "X-CSRF-Token": data.get("csrf_token", "")}
+    )
     assert res_logout.status_code == 200
     client.cookies.clear()
 
-# Helper to get admin headers
+# Helper to get admin headers (clear cookies so subsequent guest tests remain unauthenticated)
 def get_auth_headers():
     res = client.post("/api/auth/login", json={"username": TEST_ADMIN_USERNAME, "password": TEST_ADMIN_PASSWORD})
     token = res.json()["token"]
+    client.cookies.clear()
     return {"Authorization": f"Bearer {token}"}
 
 # 3. Products Endpoints
@@ -218,10 +222,13 @@ def test_orders_flow():
     assert res_auth_order_id.status_code == 200
     assert res_auth_order_id.json()["customer"] == "Rania Al-Noor"
 
-    # Verify public customer payment-status check still works without authentication
-    res_pub_status = client.get(f"/api/orders/{order_id}/payment-status")
-    assert res_pub_status.status_code == 200
-    assert res_pub_status.json()["order_id"] == order_id
+    # Verify unauthenticated anonymous payment-status lookup without Razorpay order ID fails (401),
+    # while authenticated lookup succeeds
+    res_unauth_status = unauth_client.get(f"/api/orders/{order_id}/payment-status")
+    assert res_unauth_status.status_code == 401
+    res_auth_status = client.get(f"/api/orders/{order_id}/payment-status", headers=headers)
+    assert res_auth_status.status_code == 200
+    assert res_auth_status.json()["order_id"] == order_id
 
     # Customer analytics should now have rania
     res_cust = client.get("/api/customers", headers=headers)
@@ -239,7 +246,7 @@ def test_reviews_flow():
         "text": "Stunning piece of jewellery, highly recommended!",
         "product": "Flower Pendant Necklace"
     }
-    res_rev = client.post("/api/reviews", json=rev_payload)
+    res_rev = client.post("/api/reviews", json=rev_payload, headers=headers)
     assert res_rev.status_code == 201
     rev_id = res_rev.json()["id"]
 
@@ -363,14 +370,34 @@ def test_upload_validation_and_cloudinary():
     )
     assert res_large.status_code == 413
 
-    # Upload valid image to Cloudinary
+    # Upload valid image to Cloudinary (mock Cloudinary SDK when running offline without credentials)
+    from unittest.mock import patch
+    from app.cloudinary_service import is_cloudinary_configured
     gif_bytes = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
-    res_ok = client.post(
-        "/api/upload/image",
-        headers=headers,
-        data={"folder": "dazzle_by_dua/products"},
-        files={"file": ("secondary_test.gif", gif_bytes, "image/gif")}
-    )
+    if is_cloudinary_configured():
+        res_ok = client.post(
+            "/api/upload/image",
+            headers=headers,
+            data={"folder": "dazzle_by_dua/products"},
+            files={"file": ("secondary_test.gif", gif_bytes, "image/gif")}
+        )
+    else:
+        with patch("app.cloudinary_service.is_cloudinary_configured", return_value=True), \
+             patch("cloudinary.uploader.upload", return_value={
+                 "secure_url": "https://res.cloudinary.com/demo/image/upload/v1/dazzle_by_dua/products/secondary_test.gif",
+                 "public_id": "dazzle_by_dua/products/secondary_test",
+                 "format": "gif",
+                 "bytes": len(gif_bytes),
+                 "width": 1,
+                 "height": 1,
+                 "created_at": "2026-12-01T00:00:00Z"
+             }):
+            res_ok = client.post(
+                "/api/upload/image",
+                headers=headers,
+                data={"folder": "dazzle_by_dua/products"},
+                files={"file": ("secondary_test.gif", gif_bytes, "image/gif")}
+            )
     assert res_ok.status_code == 200
     data = res_ok.json()
     assert data["success"] is True

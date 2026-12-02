@@ -1,17 +1,17 @@
 import json
+import hashlib
 import logging
 import datetime
 from fastapi import APIRouter, Request, HTTPException, Header
-from app.database import get_database, clean_doc
-from app.razorpay_service import (
-    verify_razorpay_webhook_signature,
-    is_razorpay_webhook_configured,
-    is_razorpay_configured
-)
+from pymongo.errors import DuplicateKeyError
+from app.database import get_database
+import app.razorpay_service as razorpay_service
+from app.razorpay_service import verify_razorpay_webhook_signature, is_razorpay_configured
 
 logger = logging.getLogger("dazzle.webhooks")
 
 router = APIRouter(prefix="/api/webhooks", tags=["Webhooks"])
+
 
 @router.post("/razorpay")
 async def handle_razorpay_webhook(
@@ -20,51 +20,61 @@ async def handle_razorpay_webhook(
 ):
     """
     Production-ready Razorpay webhook receiver.
-    Verifies raw body signature, ensures idempotency, and updates orders atomically.
-    Never downgrades an already confirmed 'Paid' order.
+    Verifies raw body signature strictly with RAZORPAY_WEBHOOK_SECRET,
+    enforces atomic idempotency, validates trusted order total & currency,
+    and never downgrades an already confirmed 'Paid' order.
     """
     if not x_razorpay_signature:
         logger.warning("Razorpay webhook received without X-Razorpay-Signature header.")
         raise HTTPException(status_code=400, detail="Missing X-Razorpay-Signature header.")
 
-    # 1. Read raw binary body for HMAC validation
     raw_body = await request.body()
     if not raw_body:
         raise HTTPException(status_code=400, detail="Empty webhook payload.")
 
-    # 2. Cryptographically verify signature
-    is_valid = verify_razorpay_webhook_signature(raw_body=raw_body, signature=x_razorpay_signature)
-    if not is_valid:
+    if not razorpay_service.verify_razorpay_webhook_signature(raw_body=raw_body, signature=x_razorpay_signature):
         logger.warning("Razorpay webhook signature verification failed.")
         raise HTTPException(status_code=400, detail="Invalid webhook signature.")
 
-    # 3. Parse JSON event payload
     try:
         event_payload = json.loads(raw_body.decode("utf-8"))
-    except Exception as e:
-        logger.error(f"Malformed JSON in webhook payload: {e}")
+    except Exception:
         raise HTTPException(status_code=400, detail="Malformed JSON payload.")
 
-    event_id = event_payload.get("event_id") or event_payload.get("id") or request.headers.get("X-Razorpay-Event-Id")
+    event_id = (
+        event_payload.get("event_id")
+        or event_payload.get("id")
+        or request.headers.get("X-Razorpay-Event-Id")
+        or f"sha256:{hashlib.sha256(raw_body).hexdigest()}"
+    )
     event_name = event_payload.get("event")
     logger.info(f"Received verified Razorpay webhook event: {event_name} (Event ID: {event_id})")
 
     db = get_database()
-
-    # 4. Idempotency Check: Prevent duplicate processing of the same event
-    if event_id:
-        existing_event = await db.processed_webhooks.find_one({"event_id": event_id})
-        if existing_event:
-            logger.info(f"Webhook event {event_id} has already been processed. Returning 200 OK.")
-            return {"status": "ok", "message": "Event already processed", "event": event_name}
-
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    # 5. Handle supported events
+    # Atomic deduplication lock before processing
+    try:
+        await db.processed_webhooks.insert_one({
+            "event_id": event_id,
+            "event": event_name,
+            "processed_at": now_iso
+        })
+    except DuplicateKeyError:
+        logger.info(f"Webhook event {event_id} has already been processed. Returning 200 OK.")
+        return {"status": "ok", "message": "Event already processed", "event": event_name}
+    except Exception:
+        existing_event = await db.processed_webhooks.find_one({"event_id": event_id})
+        if existing_event:
+            return {"status": "ok", "message": "Event already processed", "event": event_name}
+
     if event_name in ["payment.captured", "order.paid"]:
-        # Extract payment entity
         payment_entity = event_payload.get("payload", {}).get("payment", {}).get("entity", {})
         order_entity = event_payload.get("payload", {}).get("order", {}).get("entity", {})
+
+        if not payment_entity:
+            logger.error(f"Webhook {event_name} missing payment entity.")
+            return {"status": "error", "message": "Missing payment entity"}
 
         rzp_order_id = payment_entity.get("order_id") or order_entity.get("id")
         rzp_payment_id = payment_entity.get("id")
@@ -78,23 +88,45 @@ async def handle_razorpay_webhook(
             order = await db.orders.find_one({"razorpay_order_id": rzp_order_id})
 
         if order:
-            # Validate payment amount & currency if entity present
-            if payment_entity:
-                amount_paise = payment_entity.get("amount")
-                if amount_paise is not None:
-                    paid_in_rupees = float(amount_paise) / 100.0
-                    expected_total = float(order.get("total", 0.0))
-                    expected_subtotal = float(order.get("subtotal", expected_total))
-                    if abs(expected_total - paid_in_rupees) > 0.05 and abs(expected_subtotal - paid_in_rupees) > 0.05:
-                        logger.error(f"Webhook amount mismatch for order {order['id']}: expected {expected_total} (subtotal {expected_subtotal}), got {paid_in_rupees}")
-                        return {"status": "error", "message": "Amount mismatch"}
+            if order.get("status") == "Cancelled":
+                logger.warning(f"Webhook payment ignored for cancelled order {order['id']}.")
+                return {"status": "error", "message": "Order is cancelled"}
 
-                currency = payment_entity.get("currency")
-                if currency and currency.upper() != "INR":
-                    logger.error(f"Webhook currency mismatch for order {order['id']}: {currency}")
-                    return {"status": "error", "message": "Currency mismatch"}
+            if order.get("razorpay_order_id") and rzp_order_id and order.get("razorpay_order_id") != rzp_order_id:
+                logger.error(f"Webhook Razorpay order ID mismatch for order {order['id']}.")
+                return {"status": "error", "message": "Order ID mismatch"}
 
-            # Prevent duplicate confirmation
+            pay_status_gw = str(payment_entity.get("status") or "").strip().lower()
+            if pay_status_gw and pay_status_gw not in ("captured", "authorized"):
+                logger.warning(f"Webhook payment status '{pay_status_gw}' is not captured for order {order['id']}.")
+                return {"status": "error", "message": "Payment not captured"}
+
+            amount_paise = payment_entity.get("amount")
+            if amount_paise is None:
+                return {"status": "error", "message": "Missing payment amount"}
+
+            paid_in_rupees = float(amount_paise) / 100.0
+            expected_total = float(order.get("total", 0.0))
+            if paid_in_rupees <= 0 or abs(expected_total - paid_in_rupees) > 0.05:
+                logger.error(
+                    f"Webhook amount mismatch for order {order['id']}: expected {expected_total}, got {paid_in_rupees}"
+                )
+                return {"status": "error", "message": "Amount mismatch"}
+
+            currency = payment_entity.get("currency")
+            if not currency or currency.upper() != "INR":
+                logger.error(f"Webhook currency mismatch for order {order['id']}: {currency}")
+                return {"status": "error", "message": "Currency mismatch"}
+
+            if rzp_payment_id:
+                dup_pay = await db.orders.find_one({
+                    "razorpay_payment_id": rzp_payment_id,
+                    "id": {"$ne": order["id"]}
+                })
+                if dup_pay:
+                    logger.error(f"Duplicate razorpay_payment_id {rzp_payment_id} across orders.")
+                    return {"status": "error", "message": "Duplicate payment ID"}
+
             if order.get("paymentStatus") == "Paid":
                 logger.info(f"Order {order['id']} is already marked as Paid.")
                 if not order.get("notifications", {}).get("admin_new_order_sent"):
@@ -106,8 +138,6 @@ async def handle_razorpay_webhook(
             else:
                 method = payment_entity.get("method")
                 pay_method_label = f"Razorpay ({method.upper()})" if method else "Razorpay Online"
-                # Backfill customer_email from email field if not already set,
-                # so the order appears in the customer's My Orders section.
                 webhook_set = {
                     "status": "Processing",
                     "paymentStatus": "Paid",
@@ -119,31 +149,27 @@ async def handle_razorpay_webhook(
                 }
                 if not order.get("customer_email") and order.get("email") and not order.get("is_guest"):
                     webhook_set["customer_email"] = order["email"].strip().lower()
-                await db.orders.update_one(
-                    {"id": order["id"]},
+
+                upd = await db.orders.update_one(
+                    {"id": order["id"], "paymentStatus": {"$ne": "Paid"}},
                     {"$set": webhook_set}
                 )
-                logger.info(f"Order {order['id']} successfully updated to Paid & Processing via webhook {event_name}.")
-                updated_order = await db.orders.find_one({"id": order["id"]})
+                if upd.modified_count > 0:
+                    logger.info(f"Order {order['id']} updated to Paid & Processing via webhook {event_name}.")
+                    updated_order = await db.orders.find_one({"id": order["id"]})
 
-                # Reduce product stock exactly once
-                try:
-                    from app.routers.orders import reduce_order_inventory, record_coupon_usage
-                    await reduce_order_inventory(updated_order, db)
-                except Exception as stock_err:
-                    logger.warning(f"Failed to deduct inventory via webhook for Order #{order['id']}: {stock_err}")
+                    try:
+                        from app.routers.orders import reduce_order_inventory, record_coupon_usage
+                        await reduce_order_inventory(updated_order, db)
+                        await record_coupon_usage(updated_order, db)
+                    except Exception as post_err:
+                        logger.warning(f"Post-payment processing notice for Order #{order['id']}: {post_err}")
 
-                # Record coupon usage exactly once
-                try:
-                    await record_coupon_usage(updated_order, db)
-                except Exception as cp_err:
-                    logger.warning(f"Failed to record coupon usage via webhook for Order #{order['id']}: {cp_err}")
-
-                try:
-                    from app.resend_service import send_new_order_admin_notification
-                    await send_new_order_admin_notification(updated_order, db)
-                except Exception as notify_err:
-                    logger.warning(f"Resend notification error for order {order['id']}: {notify_err}")
+                    try:
+                        from app.resend_service import send_new_order_admin_notification
+                        await send_new_order_admin_notification(updated_order, db)
+                    except Exception as notify_err:
+                        logger.warning(f"Resend notification error for order {order['id']}: {notify_err}")
 
     elif event_name in ["payment.failed"]:
         payment_entity = event_payload.get("payload", {}).get("payment", {}).get("entity", {})
@@ -159,7 +185,6 @@ async def handle_razorpay_webhook(
             order = await db.orders.find_one({"razorpay_order_id": rzp_order_id})
 
         if order:
-            # CRITICAL: Never downgrade an already confirmed Paid order to Failed!
             if order.get("paymentStatus") == "Paid":
                 logger.info(f"Late failure event received for order {order['id']}, but order is already Paid. Ignored.")
             else:
@@ -170,7 +195,7 @@ async def handle_razorpay_webhook(
                     "payment_id": rzp_payment_id
                 }
                 await db.orders.update_one(
-                    {"id": order["id"]},
+                    {"id": order["id"], "paymentStatus": {"$ne": "Paid"}},
                     {
                         "$set": {
                             "paymentStatus": "Failed",
@@ -180,16 +205,5 @@ async def handle_razorpay_webhook(
                     }
                 )
                 logger.info(f"Order {order['id']} marked as Failed via webhook.")
-
-    # 6. Save event to deduplication store
-    if event_id:
-        try:
-            await db.processed_webhooks.insert_one({
-                "event_id": event_id,
-                "event": event_name,
-                "processed_at": now_iso
-            })
-        except Exception as e:
-            logger.warning(f"Could not persist processed webhook event {event_id}: {e}")
 
     return {"status": "ok", "event": event_name}

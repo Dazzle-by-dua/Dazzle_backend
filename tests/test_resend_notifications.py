@@ -212,7 +212,8 @@ def test_cod_order_placement_triggers_resend_notification():
         res = client.post("/api/orders", json=payload)
         assert res.status_code == 201
         order_data = res.json()
-        assert order_data["id"] == "DBD-COD-TEST-01"
+        order_id = order_data["id"]
+        assert order_id.startswith("DBD-")
 
         # Verify Resend was invoked with correct parameters
         assert mock_send.call_count == 1
@@ -220,7 +221,7 @@ def test_cod_order_placement_triggers_resend_notification():
 
         assert call_args["to"] == ["owner@dazzlebydua.com"]
         assert call_args["from"] == "orders@dazzlebydua.com"
-        assert "Order #DBD-COD-TEST-01" in call_args["subject"]
+        assert f"Order #{order_id}" in call_args["subject"]
         assert "Fatima Zahra" in call_args["html"]
         assert "Flower Pendant Necklace" in call_args["html"]
         assert "PAYMENT PENDING" in call_args["html"]
@@ -258,13 +259,14 @@ def test_resend_failure_does_not_abort_order_creation():
         # Order creation must succeed with HTTP 201 despite Resend failure
         res = client.post("/api/orders", json=payload)
         assert res.status_code == 201
-        assert res.json()["id"] == "DBD-FAILSAFE-01"
+        created_id = res.json()["id"]
+        assert created_id.startswith("DBD-")
 
         # Check DB to verify order exists and error was recorded
         import asyncio
         async def _check():
             db = get_database()
-            saved = await db.orders.find_one({"id": "DBD-FAILSAFE-01"})
+            saved = await db.orders.find_one({"id": created_id})
             assert saved["notifications"].get("admin_new_order_sent") is not True
             assert "Resend API rate limit" in saved["notifications"]["admin_new_order_error"]
 
@@ -421,7 +423,8 @@ def test_duplicate_razorpay_webhook_events_handled_idempotently():
          patch("app.resend_service.RESEND_API_KEY", "re_test_key_webhook"), \
          patch("app.resend_service.ADMIN_EMAIL", "owner@dazzlebydua.com"), \
          patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
-         patch("app.razorpay_service.is_razorpay_webhook_configured", return_value=True):
+         patch("app.razorpay_service.is_razorpay_webhook_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_WEBHOOK_SECRET", RAZORPAY_WEBHOOK_SECRET or RAZORPAY_KEY_SECRET or "test_secret_key"):
 
         mock_send.return_value = {"id": "msg_webhook_first_001"}
 
@@ -527,6 +530,7 @@ def test_accurate_payment_status_cod_vs_razorpay():
          patch("app.resend_service.RESEND_API_KEY", "re_test_key_status"), \
          patch("app.resend_service.ADMIN_EMAIL", "owner@dazzlebydua.com"), \
          patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", RAZORPAY_KEY_SECRET or "test_secret_key"), \
          patch("app.razorpay_service.fetch_payment_details") as mock_fetch:
 
         mock_send.return_value = {"id": "msg_status_test_001"}
@@ -594,7 +598,7 @@ def test_accurate_payment_status_cod_vs_razorpay():
         valid_sig = compute_payment_signature("order_rzp_ver_123", rzp_pay_id)
         mock_fetch.return_value = {
             "id": rzp_pay_id,
-            "amount": 499000,
+            "amount": 4990.0,
             "currency": "INR",
             "status": "captured",
             "method": "card"
@@ -639,12 +643,14 @@ def test_landmark_in_cod_order_and_resend_email():
         res = client.post("/api/orders", json=order_payload)
         assert res.status_code == 201
         order_data = res.json()
+        created_id = order_data["id"]
+        assert created_id.startswith("DBD-")
         assert order_data["landmark"] == "Opposite Metro Pillar 142"
 
         # Check DB record
         async def _check_db():
             db = get_database()
-            saved = await db.orders.find_one({"id": "DBD-LANDMARK-01"})
+            saved = await db.orders.find_one({"id": created_id})
             assert saved["landmark"] == "Opposite Metro Pillar 142"
 
         asyncio.run(_check_db())

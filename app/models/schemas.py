@@ -1,5 +1,20 @@
-from typing import List, Optional, Any, Dict, Union
-from pydantic import BaseModel, Field
+import re
+from typing import List, Optional, Any, Dict, Union, Literal
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+DANGEROUS_URI_RE = re.compile(r"^\s*(?:javascript|vbscript|data|file)\s*:", re.IGNORECASE)
+
+def validate_safe_url_value(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s:
+        return s
+    # Strip ASCII control characters / whitespace before checking scheme
+    compact = re.sub(r"[\x00-\x20]+", "", s)
+    if DANGEROUS_URI_RE.match(compact):
+        raise ValueError("Unsafe URL scheme is not allowed.")
+    return s
 
 # ========================================================
 # 1. Product Schemas
@@ -10,6 +25,7 @@ class ColorVariant(BaseModel):
     images: Optional[List[str]] = Field(default_factory=list)
     sku: Optional[str] = None
     inStock: Optional[bool] = True
+    stock: Optional[int] = Field(default=None, ge=0)
 
 class ProductBase(BaseModel):
     name: str
@@ -21,6 +37,7 @@ class ProductBase(BaseModel):
     img: Optional[str] = "product_flower_necklace.jpg"
     badges: Optional[List[str]] = Field(default_factory=list)
     inStock: Optional[bool] = True
+    stock: Optional[int] = Field(default=None, ge=0)
     sku: Optional[str] = None
     material: Optional[str] = None
     dimensions: Optional[str] = None
@@ -42,6 +59,7 @@ class ProductUpdate(BaseModel):
     img: Optional[str] = None
     badges: Optional[List[str]] = None
     inStock: Optional[bool] = None
+    stock: Optional[int] = Field(default=None, ge=0)
     sku: Optional[str] = None
     material: Optional[str] = None
     dimensions: Optional[str] = None
@@ -125,6 +143,18 @@ class ReviewOut(ReviewBase):
     id: int
     created_at: Optional[str] = None
 
+class PublicReviewOut(BaseModel):
+    id: int
+    name: str
+    rating: int = 5
+    text: str
+    date: Optional[str] = None
+    verified: Optional[bool] = True
+    approved: Optional[bool] = False
+    product: Optional[str] = "General"
+    product_id: Optional[Union[int, str]] = None
+    created_at: Optional[str] = None
+
 class ReviewEligibilityResponse(BaseModel):
     eligible: bool
     can_review: bool
@@ -160,6 +190,33 @@ class CouponBase(BaseModel):
 class CouponCreate(CouponBase):
     id: Optional[str] = None
 
+    @field_validator("discount")
+    @classmethod
+    def validate_discount(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("Discount cannot be negative.")
+        return v
+
+    @field_validator("minOrder")
+    @classmethod
+    def validate_min_order(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and v < 0:
+            raise ValueError("Minimum order cannot be negative.")
+        return v
+
+    @field_validator("usageLimit")
+    @classmethod
+    def validate_usage_limit(cls, v: Optional[int]) -> Optional[int]:
+        if v is not None and v < 1:
+            raise ValueError("Usage limit must be at least 1.")
+        return v
+
+    @model_validator(mode="after")
+    def validate_percent_cap(self):
+        if self.type == "percent" and self.discount > 100:
+            raise ValueError("Percentage discount cannot exceed 100%.")
+        return self
+
 class CouponUpdate(BaseModel):
     code: Optional[str] = None
     title: Optional[str] = None
@@ -176,6 +233,33 @@ class CouponUpdate(BaseModel):
     desc: Optional[str] = None
     badge: Optional[str] = None
     active: Optional[bool] = None
+
+    @field_validator("discount")
+    @classmethod
+    def validate_discount(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and v < 0:
+            raise ValueError("Discount cannot be negative.")
+        return v
+
+    @field_validator("minOrder")
+    @classmethod
+    def validate_min_order(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and v < 0:
+            raise ValueError("Minimum order cannot be negative.")
+        return v
+
+    @field_validator("usageLimit")
+    @classmethod
+    def validate_usage_limit(cls, v: Optional[int]) -> Optional[int]:
+        if v is not None and v < 1:
+            raise ValueError("Usage limit must be at least 1.")
+        return v
+
+    @model_validator(mode="after")
+    def validate_percent_cap(self):
+        if self.type == "percent" and self.discount is not None and self.discount > 100:
+            raise ValueError("Percentage discount cannot exceed 100%.")
+        return self
 
 class CouponOut(CouponBase):
     id: str
@@ -281,15 +365,15 @@ class OrderCreate(BaseModel):
     coupon_code: Optional[str] = None
 
 class OrderStatusUpdate(BaseModel):
-    status: str
-    paymentStatus: Optional[str] = None
+    status: Literal["Processing", "Packed", "Shipped", "Out for Delivery", "Delivered", "Cancelled"]
+    paymentStatus: Optional[Literal["Pending", "Paid", "Failed", "Refunded"]] = None
 
 class OrderOut(BaseModel):
     id: str
     customer: str
     email: str
     phone: Optional[str] = None
-    date: str
+    date: Optional[str] = ""
     total: float
     subtotal: Optional[float] = None
     discount: Optional[float] = None
@@ -369,6 +453,11 @@ class AnnouncementSection(BaseModel):
     linkText: Optional[str] = None
     linkUrl: Optional[str] = None
 
+    @field_validator("linkUrl")
+    @classmethod
+    def check_url(cls, v: Optional[str]) -> Optional[str]:
+        return validate_safe_url_value(v)
+
 class HeroSection(BaseModel):
     enabled: bool = True
     tag: Optional[str] = None
@@ -379,6 +468,11 @@ class HeroSection(BaseModel):
     btn2Text: Optional[str] = None
     btn2Url: Optional[str] = None
     bgImg: Optional[str] = None
+
+    @field_validator("btn1Url", "btn2Url", "bgImg")
+    @classmethod
+    def check_urls(cls, v: Optional[str]) -> Optional[str]:
+        return validate_safe_url_value(v)
 
 class CategoriesSection(BaseModel):
     enabled: bool = True
@@ -399,6 +493,11 @@ class FeaturedSection(BaseModel):
     img: Optional[str] = None
     btnText: Optional[str] = None
     btnUrl: Optional[str] = None
+
+    @field_validator("img", "btnUrl")
+    @classmethod
+    def check_urls(cls, v: Optional[str]) -> Optional[str]:
+        return validate_safe_url_value(v)
     stat1Num: Optional[str] = None
     stat1Label: Optional[str] = None
     stat2Num: Optional[str] = None
@@ -455,6 +554,11 @@ class SocialLinks(BaseModel):
     pinterest: Optional[str] = ""
     facebook: Optional[str] = ""
 
+    @field_validator("instagram", "whatsapp", "pinterest", "facebook")
+    @classmethod
+    def check_social_urls(cls, v: Optional[str]) -> Optional[str]:
+        return validate_safe_url_value(v)
+
 class StoreSettings(BaseModel):
     siteName: str = "Dazzle by Dua"
     tagline: str = "Fine Jewellery"
@@ -472,6 +576,12 @@ class StoreSettings(BaseModel):
 class NavItem(BaseModel):
     name: str
     href: str
+
+    @field_validator("href")
+    @classmethod
+    def check_href(cls, v: str) -> str:
+        res = validate_safe_url_value(v)
+        return res or ""
 
 class NavigationConfig(BaseModel):
     header: List[NavItem] = Field(default_factory=list)
@@ -522,10 +632,20 @@ class AdminLoginResponse(BaseModel):
     success: bool
     user: Optional[AdminProfile] = None
     token: Optional[str] = None
+    csrf_token: Optional[str] = None
     loginTime: Optional[str] = None
     requires_2fa: Optional[bool] = False
     temp_token: Optional[str] = None
     message: Optional[str] = None
+
+class AdminChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+    confirm_password: str = Field(..., min_length=8, max_length=128)
+
+class Admin2FASetupRequest(BaseModel):
+    password: Optional[str] = None
+    code: Optional[str] = None
 
 class Admin2FASetupResponse(BaseModel):
     success: bool

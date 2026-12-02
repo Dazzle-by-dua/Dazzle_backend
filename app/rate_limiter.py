@@ -2,14 +2,14 @@
 Shared, distributed rate limiter for Dazzle by Dua.
 Uses MongoDB persistent storage with TTL expiration when available,
 ensuring consistent rate limiting across multiple server instances/workers.
-Gracefully falls back to thread-safe in-memory sliding window when database is unavailable.
+Gracefully falls back to bounded in-memory sliding window when database is unavailable.
 """
 
 import time
 import logging
 import datetime
-from typing import Optional
 from fastapi import Request, HTTPException, status
+from app.config import TRUST_PROXY_HEADERS, TRUSTED_PROXY_HOPS
 from app.database import get_database
 
 try:
@@ -20,19 +20,40 @@ except ImportError:
 
 logger = logging.getLogger("dazzle.ratelimit")
 
-# In-memory fallback dictionary: { key: [timestamps] }
+# Bounded in-memory fallback dictionary: { key: [timestamps] }
 _in_memory_store: dict = {}
+_MAX_IN_MEMORY_KEYS = 5000
 
 
 def _get_client_ip(request: Request) -> str:
-    """Safely extract client IP, respecting trusted proxy headers."""
+    """
+    Extract client IP safely.
+    Only trusts X-Forwarded-For / X-Real-IP when TRUST_PROXY_HEADERS is explicitly enabled,
+    selecting from the right-hand trusted proxy hop rather than the client-spoofable leftmost value.
+    """
+    direct_host = request.client.host if request.client else "127.0.0.1"
+    if not TRUST_PROXY_HEADERS:
+        return direct_host
+
     forwarded_for = request.headers.get("X-Forwarded-For")
     if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
+        parts = [p.strip() for p in forwarded_for.split(",") if p.strip()]
+        if parts:
+            idx = max(0, len(parts) - TRUSTED_PROXY_HOPS)
+            return parts[idx]
     real_ip = request.headers.get("X-Real-IP")
     if real_ip:
         return real_ip.strip()
-    return request.client.host if request.client else "127.0.0.1"
+    return direct_host
+
+
+def _prune_in_memory_store(now_ts: int, max_age: int):
+    if len(_in_memory_store) < _MAX_IN_MEMORY_KEYS:
+        return
+    cutoff = now_ts - max_age
+    stale_keys = [k for k, ts_list in _in_memory_store.items() if not ts_list or ts_list[-1] <= cutoff]
+    for k in stale_keys:
+        _in_memory_store.pop(k, None)
 
 
 class RateLimiter:
@@ -56,7 +77,6 @@ class RateLimiter:
         except Exception:
             pass
 
-        # Use MongoDB persistent rate limit collection if database is connected
         if db is not None:
             try:
                 expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=self.window_seconds * 2)
@@ -90,21 +110,21 @@ class RateLimiter:
             except Exception as db_err:
                 logger.debug(f"MongoDB rate limit update error, falling back to in-memory: {db_err}")
 
-        # In-memory fallback
+        # Sliding window in-memory fallback (keyed per IP+prefix)
+        mem_key = f"{self.key_prefix}:{client_ip}"
+        _prune_in_memory_store(now_ts, self.window_seconds)
         cutoff = now_ts - self.window_seconds
-        if rate_key not in _in_memory_store:
-            _in_memory_store[rate_key] = []
-
-        # Filter out expired timestamps
-        _in_memory_store[rate_key] = [t for t in _in_memory_store[rate_key] if t > cutoff]
-        if len(_in_memory_store[rate_key]) >= self.max_requests:
-            retry_after = self.window_seconds - (now_ts - _in_memory_store[rate_key][0])
+        timestamps = [t for t in _in_memory_store.get(mem_key, []) if t > cutoff]
+        if len(timestamps) >= self.max_requests:
+            retry_after = self.window_seconds - (now_ts - timestamps[0])
+            _in_memory_store[mem_key] = timestamps
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Too many requests. Please wait {max(1, retry_after)} seconds before trying again.",
                 headers={"Retry-After": str(max(1, retry_after))}
             )
-        _in_memory_store[rate_key].append(now_ts)
+        timestamps.append(now_ts)
+        _in_memory_store[mem_key] = timestamps
 
     async def reset_request(self, request: Request):
         """Reset rate limit counter for the requesting client upon successful action."""

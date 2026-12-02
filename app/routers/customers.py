@@ -2,7 +2,7 @@ import re
 from typing import List
 from fastapi import APIRouter, HTTPException, Depends
 from app.database import get_database, clean_docs
-from app.models.schemas import CustomerOut
+from app.models.schemas import CustomerOut, OrderOut
 from app.security import get_current_admin
 
 router = APIRouter(prefix="/api/customers", tags=["Customers"])
@@ -10,7 +10,7 @@ router = APIRouter(prefix="/api/customers", tags=["Customers"])
 @router.get("", response_model=List[CustomerOut])
 async def get_customers(admin: dict = Depends(get_current_admin)):
     db = get_database()
-    orders = await db.orders.find({}).sort("created_at", -1).to_list(length=1000)
+    orders = await db.orders.find({}).sort("created_at", -1).to_list(length=10000)
 
     cust_map = {}
     for r in orders:
@@ -53,5 +53,5 @@ async def get_customer_details(email: str, admin: dict = Depends(get_current_adm
             "totalSpent": total_spent,
             "lastOrderDate": first.get("date")
         },
-        "orders": clean_docs(orders)
+        "orders": [OrderOut(**clean_o).model_dump() for clean_o in clean_docs(orders)]
     }

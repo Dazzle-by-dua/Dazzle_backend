@@ -20,10 +20,12 @@ _razorpay_state: Dict[str, Any] = {
 }
 
 def _sanitize_razorpay_error(msg: Any) -> str:
-    """Mask any API secrets, passwords, or credentials from error messages."""
+    """Mask any API secrets, webhook secrets, passwords, or credentials from error messages."""
     text = str(msg)
     if RAZORPAY_KEY_SECRET and RAZORPAY_KEY_SECRET in text:
         text = text.replace(RAZORPAY_KEY_SECRET, "[REDACTED]")
+    if RAZORPAY_WEBHOOK_SECRET and RAZORPAY_WEBHOOK_SECRET in text:
+        text = text.replace(RAZORPAY_WEBHOOK_SECRET, "[REDACTED]")
     return text
 
 def is_razorpay_configured() -> bool:
@@ -31,8 +33,8 @@ def is_razorpay_configured() -> bool:
     return bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
 
 def is_razorpay_webhook_configured() -> bool:
-    """Check if Razorpay Webhook secret is configured."""
-    return bool(RAZORPAY_WEBHOOK_SECRET or RAZORPAY_KEY_SECRET)
+    """Check if Razorpay Webhook secret is explicitly configured."""
+    return bool(RAZORPAY_WEBHOOK_SECRET)
 
 _razorpay_client_instance: Optional[razorpay.Client] = None
 
@@ -160,7 +162,7 @@ def create_razorpay_order(
         logger.error(f"Failed to create Razorpay order: {safe_err}")
         raise HTTPException(
             status_code=502,
-            detail=f"Razorpay order creation failed: {safe_err}"
+            detail="Payment gateway error while creating order. Please try again."
         )
 
 def verify_razorpay_signature(
@@ -206,10 +208,10 @@ def verify_razorpay_signature(
 
 def verify_razorpay_webhook_signature(raw_body: bytes, signature: str) -> bool:
     """
-    Cryptographically verify incoming Razorpay webhook signature with RAZORPAY_WEBHOOK_SECRET.
-    Rejects invalid signatures.
+    Cryptographically verify incoming Razorpay webhook signature strictly with RAZORPAY_WEBHOOK_SECRET.
+    Never falls back to API key secret.
     """
-    secret = RAZORPAY_WEBHOOK_SECRET or RAZORPAY_KEY_SECRET
+    secret = RAZORPAY_WEBHOOK_SECRET
     if not secret or not signature:
         return False
 
@@ -248,6 +250,7 @@ def fetch_payment_details(razorpay_payment_id: str) -> Optional[Dict[str, Any]]:
         payment = client.payment.fetch(razorpay_payment_id)
         return {
             "id": payment.get("id"),
+            "order_id": payment.get("order_id"),
             "entity": payment.get("entity"),
             "amount": payment.get("amount", 0) / 100.0,
             "currency": payment.get("currency", "INR"),

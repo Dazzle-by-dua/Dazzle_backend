@@ -1,3 +1,4 @@
+import re
 import datetime
 from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Query, Depends
@@ -18,13 +19,13 @@ async def get_products(
     query = {}
 
     if category and category.lower() != "all":
-        query["category"] = {"$regex": f"^{category}$", "$options": "i"}
+        query["category"] = {"$regex": f"^{re.escape(category)}$", "$options": "i"}
 
     if inStock is not None:
         query["inStock"] = inStock
 
     if search:
-        regex_term = {"$regex": search, "$options": "i"}
+        regex_term = {"$regex": re.escape(search), "$options": "i"}
         query["$or"] = [{"name": regex_term}, {"description": regex_term}, {"sku": regex_term}]
 
     cursor = db.products.find(query)

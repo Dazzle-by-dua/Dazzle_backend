@@ -674,7 +674,7 @@ async def send_customer_password_reset_email(email: str, name: str, reset_link: 
     """
     if not RESEND_API_KEY:
         if not IS_PRODUCTION:
-            logger.info(f"[DEV/TEST] Resend API key not set. Simulated Password Reset link for {email}: {reset_link}")
+            logger.info(f"[DEV/TEST] Resend API key not set. Simulated password reset email for {email}.")
             return {"success": True, "status": "simulated"}
         logger.error("Resend API key missing in production. Cannot deliver password reset email.")
         return {"success": False, "error": "Email service not configured"}
