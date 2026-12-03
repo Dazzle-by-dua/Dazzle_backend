@@ -649,11 +649,12 @@ class StoreSettings(BaseModel):
     siteName: str = "Dazzle by Dua"
     tagline: str = "Fine Jewellery"
     email: str = "contact@dazzlebydua.com"
-    phone: str = "+91 98765 43210"
+    phone: str = "+91 63091 39498"
     address: str = "Shop 4, Luxury Arcade, Bandra West, Mumbai, MH 400050"
     currency: str = "?"
     freeShippingThreshold: float = 2500
     logoText: Optional[str] = "Dazzle by Dua"
+    whatsappNumber: Optional[str] = None
     social: Optional[SocialLinks] = Field(default_factory=SocialLinks)
 
 # ========================================================

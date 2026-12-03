@@ -143,4 +143,7 @@ DELIVERY_FEE_HYDERABAD = float(os.getenv("DELIVERY_FEE_HYDERABAD", "50.0"))
 DELIVERY_FEE_TELANGANA = float(os.getenv("DELIVERY_FEE_TELANGANA", "70.0"))
 DELIVERY_FEE_REST_OF_INDIA = float(os.getenv("DELIVERY_FEE_REST_OF_INDIA", "90.0"))
 
+# Public Business WhatsApp Number (international digits without +, e.g. 916309139498)
+WHATSAPP_BUSINESS_NUMBER = os.getenv("WHATSAPP_BUSINESS_NUMBER", "").strip()
+
 

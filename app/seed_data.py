@@ -370,14 +370,14 @@ DEFAULT_SETTINGS = {
     "siteName": "Dazzle by Dua",
     "tagline": "Fine Jewellery",
     "email": "contact@dazzlebydua.com",
-    "phone": "+91 98765 43210",
+    "phone": "+91 63091 39498",
     "address": "Shop 4, Luxury Arcade, Bandra West, Mumbai, MH 400050",
     "currency": "₹",
     "freeShippingThreshold": 2500,
     "logoText": "Dazzle by Dua",
     "social": {
         "instagram": "https://instagram.com/dazzlebydua",
-        "whatsapp": "https://wa.me/919876543210",
+        "whatsapp": "https://wa.me/916309139498",
         "pinterest": "#",
         "facebook": "#"
     }
