@@ -572,7 +572,7 @@ def test_upload_rejects_spoofed_mime_type():
 
 
 def test_upload_rejects_svg_script_injection():
-    """SVG files must be rejected to prevent Stored XSS and XML entity attacks."""
+    """Malicious SVG files containing scripts must be rejected to prevent Stored XSS."""
     admin_token = get_admin_token()
     headers = {"Authorization": f"Bearer {admin_token}"}
     
@@ -583,7 +583,7 @@ def test_upload_rejects_svg_script_injection():
         headers=headers
     )
     assert res.status_code == 400
-    assert "SVG uploads are disabled for security reasons" in res.json()["detail"]
+    assert "script" in res.json()["detail"].lower()
 
 
 def test_upload_rejects_invalid_corrupted_contents():

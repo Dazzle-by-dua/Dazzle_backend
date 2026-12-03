@@ -15,6 +15,7 @@ from app.cloudinary_service import (
     upload_image_to_cloudinary,
     delete_image_from_cloudinary
 )
+from app.svg_sanitizer import sanitize_and_rasterize_svg_to_webp
 
 router = APIRouter(prefix="/api/media", tags=["Media Assets"])
 
@@ -23,6 +24,41 @@ MAX_IMAGE_HEIGHT = 5000
 MAX_IMAGE_PIXELS = 25_000_000
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "GIF", "WEBP", "AVIF"}
+RASTER_CONTENT_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp", "image/avif"}
+
+
+def is_allowed_upload_mime_or_svg(content_type: str, filename: str = "") -> bool:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    fname = (filename or "").strip().lower()
+    if ct.startswith("image/"):
+        return True
+    if not ct and fname.endswith(".svg"):
+        return True
+    return False
+
+
+def is_svg_upload_candidate(content_type: str, filename: str = "") -> bool:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    fname = (filename or "").strip().lower()
+    if ct in RASTER_CONTENT_TYPES:
+        return False
+    return ct == "image/svg+xml" or (fname.endswith(".svg") and ct in ("", "image/svg+xml"))
+
+
+def process_and_sanitize_uploaded_image(content: bytes, content_type: str = "", filename: str = "") -> tuple[bytes, str]:
+    """
+    Validate and sanitize either a standard raster image or an SVG image.
+    SVG inputs are strictly parsed/validated against XSS/XXE/SSRF and rasterized to WEBP.
+    Raster inputs pass through magic-byte + Pillow validation and metadata-stripping re-encoding.
+    Returns (clean_bytes, normalized_format).
+    """
+    if is_svg_upload_candidate(content_type, filename):
+        webp_bytes, _, _ = sanitize_and_rasterize_svg_to_webp(content)
+        return webp_bytes, "webp"
+
+    detected_format = validate_image_signature(content)
+    clean_bytes = sanitize_and_reencode_image(content, detected_format)
+    return clean_bytes, detected_format
 
 
 @router.get("", response_model=List[MediaOut])
@@ -156,10 +192,10 @@ async def upload_media(
     disp_title = (title or raw_name.rsplit(".", 1)[0].replace("_", " ").title())[:120]
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    if not file.content_type or not file.content_type.startswith("image/"):
+    if not is_allowed_upload_mime_or_svg(file.content_type or "", raw_name):
         raise HTTPException(
             status_code=400,
-            detail="Only image files (JPEG, PNG, WEBP, GIF, AVIF) are allowed."
+            detail="Only image files (JPEG, PNG, WEBP, GIF, AVIF, SVG) are allowed."
         )
 
     MAX_FILE_SIZE = 10 * 1024 * 1024
@@ -183,8 +219,11 @@ async def upload_media(
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     file_bytes = b"".join(chunks)
-    detected_format = validate_image_signature(file_bytes)
-    clean_bytes = sanitize_and_reencode_image(file_bytes, detected_format)
+    clean_bytes, detected_format = process_and_sanitize_uploaded_image(
+        file_bytes,
+        content_type=file.content_type or "",
+        filename=raw_name,
+    )
     detected_mime = f"image/{detected_format}"
 
     safe_base = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_name.rsplit(".", 1)[0]).lower()[:40] or "image"

@@ -12,7 +12,10 @@ from app.cloudinary_service import (
     delete_image_from_cloudinary,
     get_cloudinary_health
 )
-from app.routers.media import validate_image_signature, sanitize_and_reencode_image
+from app.routers.media import (
+    is_allowed_upload_mime_or_svg,
+    process_and_sanitize_uploaded_image,
+)
 
 router = APIRouter(prefix="/api/upload", tags=["Cloudinary Upload"])
 logger = logging.getLogger("dazzle.upload")
@@ -61,10 +64,11 @@ async def upload_image(
     if clean_folder not in ALLOWED_UPLOAD_FOLDERS:
         raise HTTPException(status_code=400, detail="Invalid upload folder.")
 
-    if not file.content_type or not file.content_type.startswith("image/"):
+    raw_name = (file.filename or "image.jpg").replace("\\", "/").split("/")[-1]
+    if not is_allowed_upload_mime_or_svg(file.content_type or "", raw_name):
         raise HTTPException(
             status_code=400,
-            detail="Only image files (JPEG, PNG, WEBP, GIF, AVIF) are allowed."
+            detail="Only image files (JPEG, PNG, WEBP, GIF, AVIF, SVG) are allowed."
         )
 
     MAX_FILE_SIZE = 10 * 1024 * 1024
@@ -88,10 +92,12 @@ async def upload_image(
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     file_bytes = b"".join(chunks)
-    detected_format = validate_image_signature(file_bytes)
-    clean_bytes = sanitize_and_reencode_image(file_bytes, detected_format)
+    clean_bytes, detected_format = process_and_sanitize_uploaded_image(
+        file_bytes,
+        content_type=file.content_type or "",
+        filename=raw_name,
+    )
 
-    raw_name = (file.filename or "image.jpg").replace("\\", "/").split("/")[-1]
     safe_base = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_name.rsplit(".", 1)[0]).lower()[:40] or "image"
     server_filename = f"{safe_base}_{uuid.uuid4().hex[:10]}.{detected_format}"
     display_title = (title or raw_name.rsplit(".", 1)[0].replace("_", " ").title())[:120]
