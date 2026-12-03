@@ -266,14 +266,48 @@ class CouponOut(CouponBase):
 
 class ComboBase(BaseModel):
     name: str
-    discount: str
+    discount: Optional[str] = ""
     price: float
-    oldPrice: float
+    oldPrice: Optional[float] = 0.0
     items: List[str] = Field(default_factory=list)
     images: List[str] = Field(default_factory=list)
+    img: Optional[str] = None
+    description: Optional[str] = None
+    category: Optional[str] = "combos"
+    sku: Optional[str] = None
+    inStock: Optional[bool] = True
+    stock: Optional[int] = Field(default=None, ge=0)
+    badges: Optional[List[str]] = Field(default_factory=lambda: ["combo", "offer"])
+    itemIds: Optional[List[Union[int, str]]] = Field(default_factory=list)
+    rating: Optional[float] = 0.0
+    reviews: Optional[int] = 0
+
+    @field_validator("img")
+    @classmethod
+    def validate_combo_img(cls, v: Optional[str]) -> Optional[str]:
+        return validate_safe_url_value(v)
+
+    @field_validator("images")
+    @classmethod
+    def validate_combo_images(cls, v: List[str]) -> List[str]:
+        return [validate_safe_url_value(im) or "" for im in (v or []) if im is not None]
 
 class ComboCreate(ComboBase):
     id: Optional[str] = None
+
+    @field_validator("price")
+    @classmethod
+    def validate_price(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("Combo selling price must be greater than zero.")
+        return v
+
+    @field_validator("oldPrice")
+    @classmethod
+    def validate_old_price(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and v < 0:
+            raise ValueError("Original price cannot be negative.")
+        return v
 
 class ComboUpdate(BaseModel):
     name: Optional[str] = None
@@ -282,9 +316,48 @@ class ComboUpdate(BaseModel):
     oldPrice: Optional[float] = None
     items: Optional[List[str]] = None
     images: Optional[List[str]] = None
+    img: Optional[str] = None
+    description: Optional[str] = None
+    category: Optional[str] = None
+    sku: Optional[str] = None
+    inStock: Optional[bool] = None
+    stock: Optional[int] = Field(default=None, ge=0)
+    badges: Optional[List[str]] = None
+    itemIds: Optional[List[Union[int, str]]] = None
+    rating: Optional[float] = None
+    reviews: Optional[int] = None
+
+    @field_validator("price")
+    @classmethod
+    def validate_price(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and v <= 0:
+            raise ValueError("Combo selling price must be greater than zero.")
+        return v
+
+    @field_validator("oldPrice")
+    @classmethod
+    def validate_old_price(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and v < 0:
+            raise ValueError("Original price cannot be negative.")
+        return v
+
+    @field_validator("img")
+    @classmethod
+    def validate_combo_img(cls, v: Optional[str]) -> Optional[str]:
+        return validate_safe_url_value(v)
+
+    @field_validator("images")
+    @classmethod
+    def validate_combo_images(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+        if v is None:
+            return None
+        return [validate_safe_url_value(im) or "" for im in v if im is not None]
 
 class ComboOut(ComboBase):
     id: str
+
+class ComboStockUpdate(BaseModel):
+    inStock: bool
 
 class OffersOut(BaseModel):
     coupons: List[CouponOut]
@@ -336,6 +409,11 @@ class OrderItem(BaseModel):
     qty: int = 1
     variant: Optional[str] = None
     img: Optional[str] = None
+    category: Optional[str] = None
+    isCombo: Optional[bool] = None
+    comboItems: Optional[List[str]] = None
+    oldPrice: Optional[float] = None
+    discount: Optional[str] = None
 
 
 class OrderCreate(BaseModel):

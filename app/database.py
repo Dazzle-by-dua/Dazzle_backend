@@ -360,14 +360,27 @@ class DatabaseManager:
 
         if await self.db.combos.count_documents({}) == 0:
             for cb in DEFAULT_OFFERS.get("combos", []):
+                combo_images = list(cb.get("images", []))
                 await self.db.combos.insert_one({
                     "id": cb["id"],
                     "name": cb["name"],
-                    "discount": cb["discount"],
+                    "discount": cb.get("discount", ""),
                     "price": float(cb["price"]),
-                    "oldPrice": float(cb["oldPrice"]),
+                    "oldPrice": float(cb.get("oldPrice") or 0),
+                    "img": cb.get("img") or (combo_images[0] if combo_images else "product_flower_necklace.jpg"),
+                    "category": cb.get("category") or "combos",
+                    "sku": cb.get("sku") or f"DBD-{str(cb['id']).upper()}",
+                    "inStock": bool(cb.get("inStock", True)),
+                    "stock": cb.get("stock"),
+                    "badges": list(cb.get("badges", ["combo", "offer"])),
+                    "description": cb.get("description"),
                     "items": list(cb.get("items", [])),
-                    "images": list(cb.get("images", []))
+                    "itemIds": list(cb.get("itemIds", [])),
+                    "images": combo_images,
+                    "rating": float(cb.get("rating", 0.0)),
+                    "reviews": int(cb.get("reviews", 0)),
+                    "created_at": now_iso,
+                    "updated_at": now_iso
                 })
 
         # 6. Orders
@@ -622,14 +635,27 @@ async def import_all_data(data: Dict[str, Any]) -> bool:
                     raise ValueError("Invalid combos list")
                 validated_combos = []
                 for cb in data["offers"]["combos"]:
+                    combo_images = list(cb.get("images", []))
                     validated_combos.append({
                         "id": str(cb["id"]),
                         "name": str(cb["name"]),
-                        "discount": str(cb["discount"]),
+                        "discount": str(cb.get("discount") or ""),
                         "price": float(cb["price"]),
-                        "oldPrice": float(cb["oldPrice"]),
+                        "oldPrice": float(cb.get("oldPrice") or 0),
+                        "img": cb.get("img") or (combo_images[0] if combo_images else "product_flower_necklace.jpg"),
+                        "category": cb.get("category") or "combos",
+                        "sku": cb.get("sku") or f"DBD-{str(cb['id']).upper()}",
+                        "inStock": bool(cb.get("inStock", True)),
+                        "stock": int(cb["stock"]) if cb.get("stock") is not None else None,
+                        "badges": list(cb.get("badges", ["combo", "offer"])),
+                        "description": cb.get("description"),
                         "items": list(cb.get("items", [])),
-                        "images": list(cb.get("images", []))
+                        "itemIds": list(cb.get("itemIds", [])),
+                        "images": combo_images,
+                        "rating": float(cb.get("rating", 0.0)),
+                        "reviews": int(cb.get("reviews", 0)),
+                        "created_at": cb.get("created_at") or now_iso,
+                        "updated_at": now_iso
                     })
                 await db.combos.delete_many({})
                 if validated_combos:

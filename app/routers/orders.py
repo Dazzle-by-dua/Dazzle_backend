@@ -47,6 +47,40 @@ router = APIRouter(prefix="/api/orders", tags=["Orders"])
 
 order_rate_limiter = RateLimiter(max_requests=15, window_seconds=600, key_prefix="order_create")
 
+async def _resolve_combo_component_products(db, combo: dict) -> list:
+    """
+    Resolve component product documents from db.products for a combo using
+    explicit itemIds first, then exact case-insensitive item name matches.
+    """
+    resolved = []
+    seen_ids = set()
+
+    for cid in (combo.get("itemIds") or []):
+        if cid is None:
+            continue
+        prod = None
+        cid_str = str(cid).strip()
+        if cid_str.isdigit():
+            prod = await db.products.find_one({"id": int(cid_str)})
+        if not prod and cid_str:
+            prod = await db.products.find_one({"id": cid_str})
+        if prod and str(prod.get("id")) not in seen_ids:
+            seen_ids.add(str(prod.get("id")))
+            resolved.append(prod)
+
+    if not resolved:
+        for item_name in (combo.get("items") or []):
+            clean_name = str(item_name or "").strip()
+            if not clean_name:
+                continue
+            prod = await db.products.find_one({"name": {"$regex": f"^\\s*{re.escape(clean_name)}\\s*$", "$options": "i"}})
+            if prod and str(prod.get("id")) not in seen_ids:
+                seen_ids.add(str(prod.get("id")))
+                resolved.append(prod)
+
+    return resolved
+
+
 async def calculate_trusted_order_total(
     db,
     items: list,
@@ -56,9 +90,9 @@ async def calculate_trusted_order_total(
     address: Optional[str] = None
 ):
     """
-    Calculate subtotal, discount, location-based shipping, and total from trusted MongoDB product prices.
-    Strictly validates product existence, availability, and positive quantities.
-    Returns (trusted_total, subtotal, discount, verified_items, shipping_fee, delivery_info).
+    Calculate subtotal, discount, location-based shipping, and total from trusted MongoDB product and combo prices.
+    Strictly validates product/combo existence, availability, and positive quantities.
+    Returns (trusted_total, subtotal, discount, verified_items, shipping_fee, delivery_info, coupon_meta).
     """
     if not items or len(items) > 50:
         raise HTTPException(status_code=400, detail="Order must contain between 1 and 50 line items.")
@@ -66,6 +100,7 @@ async def calculate_trusted_order_total(
     subtotal = 0.0
     verified_items = []
     qty_by_product = {}
+    qty_by_combo = {}
 
     for it in items:
         item_dict = it.model_dump() if hasattr(it, "model_dump") else dict(it)
@@ -81,37 +116,22 @@ async def calculate_trusted_order_total(
         except (ValueError, TypeError):
             raise HTTPException(status_code=400, detail=f"Quantity for product ID '{pid}' must be a positive integer between 1 and 100.")
 
-        # Lookup true price & availability strictly from database products collection
+        # Lookup true price & availability strictly from database products or combos collection
         product = None
-        try:
-            numeric_id = int(pid)
-            product = await db.products.find_one({"id": numeric_id})
-        except (ValueError, TypeError):
-            pass
-        if not product:
-            product = await db.products.find_one({"id": str(pid)})
+        pid_str = str(pid).strip()
+        if isinstance(pid, int) or pid_str.isdigit():
+            product = await db.products.find_one({"id": int(pid_str)})
+        if not product and pid_str:
+            product = await db.products.find_one({"id": pid_str})
 
-        if not product:
+        combo = None
+        if not product and pid_str:
+            combo = await db.combos.find_one({"id": pid_str})
+
+        if not product and not combo:
             raise HTTPException(
                 status_code=400,
                 detail=f"Product with ID '{pid}' does not exist or is not available."
-            )
-
-        if not product.get("inStock", True):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Product '{product.get('name', pid)}' is currently out of stock."
-            )
-
-        prod_key = str(product.get("id"))
-        qty_by_product[prod_key] = qty_by_product.get(prod_key, 0) + qty
-        avail_stock = product.get("stock") if isinstance(product.get("stock"), (int, float)) else (
-            product.get("stock_quantity") if isinstance(product.get("stock_quantity"), (int, float)) else None
-        )
-        if avail_stock is not None and qty_by_product[prod_key] > int(avail_stock):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Insufficient stock for product '{product.get('name', pid)}'."
             )
 
         raw_variant = item_dict.get("variant")
@@ -120,6 +140,25 @@ async def calculate_trusted_order_total(
             clean_variant = str(raw_variant).strip()
             if len(clean_variant) > 100 or "<" in clean_variant or ">" in clean_variant:
                 raise HTTPException(status_code=400, detail="Invalid product variant format.")
+
+        if product:
+            if not product.get("inStock", True):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Product '{product.get('name', pid)}' is currently out of stock."
+                )
+
+            prod_key = str(product.get("id"))
+            qty_by_product[prod_key] = qty_by_product.get(prod_key, 0) + qty
+            avail_stock = product.get("stock") if isinstance(product.get("stock"), (int, float)) else (
+                product.get("stock_quantity") if isinstance(product.get("stock_quantity"), (int, float)) else None
+            )
+            if avail_stock is not None and qty_by_product[prod_key] > int(avail_stock):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Insufficient stock for product '{product.get('name', pid)}'."
+                )
+
             if clean_variant:
                 for cv in (product.get("colorVariants") or []):
                     if isinstance(cv, dict) and str(cv.get("color", "")).strip().lower() == clean_variant.lower():
@@ -129,26 +168,88 @@ async def calculate_trusted_order_total(
                                 detail=f"Variant '{clean_variant}' for '{product.get('name', pid)}' is currently out of stock."
                             )
 
-        trusted_price = float(product.get("price", 0.0))
-        if trusted_price <= 0:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid pricing configured for product '{product.get('name', pid)}'."
-            )
-        item_name = product.get("name", "Jewellery Item")
-        item_img = product.get("img", "")
+            trusted_price = float(product.get("price", 0.0))
+            if trusted_price <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid pricing configured for product '{product.get('name', pid)}'."
+                )
+            item_name = product.get("name", "Jewellery Item")
+            item_img = product.get("img", "")
 
-        line_total = trusted_price * qty
-        subtotal += line_total
-        verified_items.append({
-            "id": pid,
-            "name": item_name,
-            "category": product.get("category"),
-            "price": trusted_price,
-            "qty": qty,
-            "variant": clean_variant,
-            "img": item_img
-        })
+            line_total = trusted_price * qty
+            subtotal += line_total
+            verified_items.append({
+                "id": pid,
+                "name": item_name,
+                "category": product.get("category"),
+                "price": trusted_price,
+                "qty": qty,
+                "variant": clean_variant,
+                "img": item_img
+            })
+        else:
+            # Validated Jewellery Combo from db.combos
+            if not combo.get("inStock", True):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Combo '{combo.get('name', pid)}' is currently out of stock."
+                )
+
+            combo_key = str(combo.get("id"))
+            qty_by_combo[combo_key] = qty_by_combo.get(combo_key, 0) + qty
+            combo_stock = combo.get("stock") if isinstance(combo.get("stock"), (int, float)) else None
+            if combo_stock is not None and qty_by_combo[combo_key] > int(combo_stock):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Insufficient stock for combo '{combo.get('name', pid)}'."
+                )
+
+            comp_products = await _resolve_combo_component_products(db, combo)
+            for comp in comp_products:
+                if not comp.get("inStock", True):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Combo '{combo.get('name', pid)}' is currently unavailable because '{comp.get('name', comp.get('id'))}' is out of stock."
+                    )
+                comp_key = str(comp.get("id"))
+                qty_by_product[comp_key] = qty_by_product.get(comp_key, 0) + qty
+                comp_stock = comp.get("stock") if isinstance(comp.get("stock"), (int, float)) else (
+                    comp.get("stock_quantity") if isinstance(comp.get("stock_quantity"), (int, float)) else None
+                )
+                if comp_stock is not None and qty_by_product[comp_key] > int(comp_stock):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Insufficient stock for '{comp.get('name', comp_key)}' included in combo '{combo.get('name', pid)}'."
+                    )
+
+            trusted_price = float(combo.get("price", 0.0))
+            if trusted_price <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid pricing configured for combo '{combo.get('name', pid)}'."
+                )
+
+            item_name = combo.get("name", "Jewellery Combo")
+            combo_images = combo.get("images") or []
+            item_img = combo.get("img") or (combo_images[0] if combo_images else "product_flower_necklace.jpg")
+            old_price_val = combo.get("oldPrice")
+
+            line_total = trusted_price * qty
+            subtotal += line_total
+            verified_items.append({
+                "id": str(combo.get("id")),
+                "name": item_name,
+                "category": combo.get("category") or "combos",
+                "price": trusted_price,
+                "oldPrice": float(old_price_val) if old_price_val is not None else None,
+                "discount": combo.get("discount"),
+                "qty": qty,
+                "variant": clean_variant,
+                "img": item_img,
+                "isCombo": True,
+                "comboItems": list(combo.get("items") or [])
+            })
 
     # Location-based fixed delivery fee:
     # Hyderabad: ₹50, Telangana: ₹70, All other Indian States/UTs: ₹90
@@ -307,11 +408,10 @@ async def reduce_order_inventory(order: dict, db) -> bool:
         pid = it.get("id")
         qty = int(it.get("qty", 1) or 1)
         if pid is not None:
-            prod_query = {"id": pid}
-            try:
-                prod_query = {"$or": [{"id": int(pid)}, {"id": str(pid)}]}
-            except (ValueError, TypeError):
-                pass
+            pid_str = str(pid).strip()
+            prod_query = {"id": pid_str}
+            if isinstance(pid, int) or pid_str.isdigit():
+                prod_query = {"$or": [{"id": int(pid_str)}, {"id": pid_str}]}
 
             p = await db.products.find_one(prod_query)
             if p:
@@ -329,6 +429,32 @@ async def reduce_order_inventory(order: dict, db) -> bool:
                         {"$set": {"stock_quantity": new_stock, "inStock": new_stock > 0}}
                     )
                     logger.info(f"Reduced stock_quantity for product {pid}: {p['stock_quantity']} -> {new_stock}")
+            elif pid_str:
+                combo = await db.combos.find_one({"id": pid_str})
+                if combo:
+                    if "stock" in combo and isinstance(combo["stock"], (int, float)):
+                        new_stock = max(0, int(combo["stock"]) - qty)
+                        await db.combos.update_one(
+                            {"_id": combo["_id"]},
+                            {"$set": {"stock": new_stock, "inStock": new_stock > 0}}
+                        )
+                        logger.info(f"Reduced stock for combo {pid_str}: {combo['stock']} -> {new_stock}")
+                    for comp in await _resolve_combo_component_products(db, combo):
+                        fresh_comp = await db.products.find_one({"_id": comp["_id"]})
+                        if not fresh_comp:
+                            continue
+                        if "stock" in fresh_comp and isinstance(fresh_comp["stock"], (int, float)):
+                            new_comp_stock = max(0, int(fresh_comp["stock"]) - qty)
+                            await db.products.update_one(
+                                {"_id": fresh_comp["_id"]},
+                                {"$set": {"stock": new_comp_stock, "inStock": new_comp_stock > 0}}
+                            )
+                        elif "stock_quantity" in fresh_comp and isinstance(fresh_comp["stock_quantity"], (int, float)):
+                            new_comp_stock = max(0, int(fresh_comp["stock_quantity"]) - qty)
+                            await db.products.update_one(
+                                {"_id": fresh_comp["_id"]},
+                                {"$set": {"stock_quantity": new_comp_stock, "inStock": new_comp_stock > 0}}
+                            )
 
     return True
 

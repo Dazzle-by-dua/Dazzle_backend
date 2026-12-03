@@ -140,6 +140,15 @@ def generate_order_email_content(order: Dict[str, Any]) -> Dict[str, str]:
         safe_product_url = html.escape(product_url, quote=True)
 
         variant_html = f"<div style='font-size:12px;color:#888;'>Variant: {safe_variant}</div>" if variant else ""
+        combo_items = item.get("comboItems") or []
+        combo_html = ""
+        combo_text = ""
+        if item.get("isCombo") or combo_items:
+            safe_combo_items = ", ".join(html.escape(str(ci)) for ci in combo_items if str(ci).strip())
+            combo_label = f"<span style='display:inline-block;background:#F7EFE3;color:#B99461;border:1px solid #E8DDD0;font-size:10px;font-weight:700;padding:1px 6px;border-radius:10px;margin-right:4px;'>COMBO</span>"
+            combo_html = f"<div style='font-size:11px;color:#666;margin-top:3px;'>{combo_label}{('Includes: ' + safe_combo_items) if safe_combo_items else ''}</div>"
+            if safe_combo_items:
+                combo_text = f"\n    Includes: {', '.join(str(ci) for ci in combo_items if str(ci).strip())}"
 
         items_html_rows.append(f"""
         <tr style="border-bottom: 1px solid #ECECEC;">
@@ -150,6 +159,7 @@ def generate_order_email_content(order: Dict[str, Any]) -> Dict[str, str]:
             <div style="font-weight: 600; font-size: 14px; color: #1A1A1A;">{safe_item_name}</div>
             <div style="font-size: 11px; color: #777;">ID: {html.escape(str(item_id))}</div>
             {variant_html}
+            {combo_html}
             <div style="margin-top: 4px;">
               <a href="{safe_product_url}" style="font-size: 12px; color: #C5A880; font-weight: 600; text-decoration: none;">View Product &rarr;</a>
             </div>
@@ -168,7 +178,7 @@ def generate_order_email_content(order: Dict[str, Any]) -> Dict[str, str]:
 
         variant_text = f" ({variant})" if variant else ""
         items_text_rows.append(
-            f"  * {item_name}{variant_text} [Qty: {qty}] @ Rs. {price:,.2f} = Rs. {line_total:,.2f}\n"
+            f"  * {item_name}{variant_text} [Qty: {qty}] @ Rs. {price:,.2f} = Rs. {line_total:,.2f}{combo_text}\n"
             f"    Link: {product_url}"
         )
 

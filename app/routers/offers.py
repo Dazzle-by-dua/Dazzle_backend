@@ -1,4 +1,5 @@
 import random
+import secrets
 import datetime
 from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
@@ -12,6 +13,7 @@ from app.models.schemas import (
     ComboOut,
     ComboCreate,
     ComboUpdate,
+    ComboStockUpdate,
     ValidateCouponRequest,
     ValidateCouponResponse
 )
@@ -375,19 +377,68 @@ async def get_combos():
     combos = await db.combos.find({}).to_list(length=100)
     return clean_docs(combos)
 
+@router.get("/combos/{combo_id}", response_model=ComboOut)
+async def get_combo_by_id(combo_id: str):
+    db = get_database()
+    combo = await db.combos.find_one({"id": combo_id})
+    if not combo:
+        raise HTTPException(status_code=404, detail=f"Combo with ID '{combo_id}' not found.")
+    return clean_doc(combo)
+
 @router.post("/combos", response_model=ComboOut, status_code=201)
 async def add_combo(payload: ComboCreate, admin: dict = Depends(get_current_admin)):
-    cid = payload.id or f"cb_{random.randint(100, 999)}"
     db = get_database()
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    if payload.id and str(payload.id).strip():
+        cid = str(payload.id).strip()
+        if cid.isdigit():
+            raise HTTPException(status_code=400, detail="Combo ID cannot be purely numeric; use a prefixed identifier (e.g., cb_101).")
+        if await db.combos.find_one({"id": cid}) or await db.products.find_one({"id": cid}):
+            raise HTTPException(status_code=400, detail=f"Combo with ID '{cid}' already exists.")
+    else:
+        while True:
+            cid = f"cb_{secrets.token_hex(4)}"
+            if not await db.combos.find_one({"id": cid}) and not await db.products.find_one({"id": cid}):
+                break
+
+    images = [str(im).strip() for im in (payload.images or []) if im and str(im).strip()]
+    primary_img = (payload.img or "").strip() or (images[0] if images else "product_flower_necklace.jpg")
+    if not images:
+        images = [primary_img]
+
+    old_price = float(payload.oldPrice) if payload.oldPrice is not None else 0.0
+    price = float(payload.price)
+    discount_str = (payload.discount or "").strip()
+    if not discount_str and old_price > price > 0:
+        pct = round(((old_price - price) / old_price) * 100)
+        if pct > 0:
+            discount_str = f"{pct}% OFF"
+
+    in_stock = True if payload.inStock is None else bool(payload.inStock)
+    if payload.stock is not None and int(payload.stock) <= 0:
+        in_stock = False
 
     doc = {
         "id": cid,
-        "name": payload.name,
-        "discount": payload.discount,
-        "price": float(payload.price),
-        "oldPrice": float(payload.oldPrice),
-        "items": list(payload.items),
-        "images": list(payload.images)
+        "name": payload.name.strip(),
+        "discount": discount_str,
+        "price": price,
+        "oldPrice": old_price,
+        "img": primary_img,
+        "category": (payload.category or "combos").strip() or "combos",
+        "sku": (payload.sku or f"DBD-{cid.upper()}").strip(),
+        "inStock": in_stock,
+        "stock": int(payload.stock) if payload.stock is not None else None,
+        "badges": list(payload.badges) if payload.badges is not None else ["combo", "offer"],
+        "description": payload.description.strip() if isinstance(payload.description, str) and payload.description.strip() else None,
+        "items": [str(it).strip() for it in (payload.items or []) if str(it).strip()],
+        "itemIds": list(payload.itemIds or []),
+        "images": images,
+        "rating": float(payload.rating or 0.0),
+        "reviews": int(payload.reviews or 0),
+        "created_at": now_iso,
+        "updated_at": now_iso
     }
     await db.combos.insert_one(doc)
     return clean_doc(doc)
@@ -399,10 +450,44 @@ async def update_combo(combo_id: str, payload: ComboUpdate, admin: dict = Depend
     if not existing:
         raise HTTPException(status_code=404, detail="Combo not found.")
 
-    update_data = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    payload_dict = payload.model_dump(exclude_unset=True)
+    nullable_fields = {"oldPrice", "stock", "description", "sku"}
+    update_data = {
+        k: v for k, v in payload_dict.items()
+        if v is not None or k in nullable_fields
+    }
+    if "images" in update_data and isinstance(update_data["images"], list):
+        update_data["images"] = [str(im).strip() for im in update_data["images"] if im and str(im).strip()]
+        if "img" not in update_data and update_data["images"]:
+            cur_img = str(existing.get("img") or "").strip()
+            if not cur_img or not cur_img.startswith("http"):
+                update_data["img"] = update_data["images"][0]
+    if "items" in update_data and isinstance(update_data["items"], list):
+        update_data["items"] = [str(it).strip() for it in update_data["items"] if str(it).strip()]
+    if "stock" in update_data and update_data["stock"] is not None:
+        if "inStock" not in update_data:
+            update_data["inStock"] = int(update_data["stock"]) > 0
+    update_data["updated_at"] = now_iso
+
     if update_data:
         await db.combos.update_one({"id": combo_id}, {"$set": update_data})
 
+    updated = await db.combos.find_one({"id": combo_id})
+    return clean_doc(updated)
+
+@router.patch("/combos/{combo_id}/stock", response_model=ComboOut)
+async def toggle_combo_stock(combo_id: str, payload: ComboStockUpdate, admin: dict = Depends(get_current_admin)):
+    db = get_database()
+    existing = await db.combos.find_one({"id": combo_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Combo not found.")
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    await db.combos.update_one(
+        {"id": combo_id},
+        {"$set": {"inStock": bool(payload.inStock), "updated_at": now_iso}}
+    )
     updated = await db.combos.find_one({"id": combo_id})
     return clean_doc(updated)
 

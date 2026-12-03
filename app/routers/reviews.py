@@ -62,7 +62,8 @@ async def compute_and_update_product_rating(db, prod: dict) -> dict:
     review_count = len(valid_ratings)
     avg_rating = round(sum(valid_ratings) / review_count, 1) if review_count > 0 else 0.0
 
-    await db.products.update_one(
+    target_collection = db.combos if prod.get("_is_combo") else db.products
+    await target_collection.update_one(
         {"id": pid},
         {"$set": {"rating": avg_rating, "reviews": review_count}},
     )
@@ -74,7 +75,7 @@ async def recalculate_product_rating(
     product_id: Any = None,
     product_name: Optional[str] = None,
 ) -> None:
-    """Find matching product(s) by ID or name and recalculate their rating and review count."""
+    """Find matching product(s) or combo(s) by ID or name and recalculate their rating and review count."""
     targets = []
     pid_str = str(product_id).strip() if product_id is not None else ""
     if pid_str:
@@ -82,11 +83,23 @@ async def recalculate_product_rating(
         if pid_str.isdigit():
             id_candidates.append(int(pid_str))
         targets = await db.products.find({"id": {"$in": id_candidates}}).to_list(length=50)
+        if not targets:
+            combo_targets = await db.combos.find({"id": {"$in": id_candidates}}).to_list(length=50)
+            for ct in combo_targets:
+                ct["_is_combo"] = True
+            targets = combo_targets
     elif product_name and product_name.strip() and product_name.strip().lower() != "general":
         clean_name = product_name.strip()
         targets = await db.products.find({
             "name": {"$regex": f"^\\s*{re.escape(clean_name)}\\s*$", "$options": "i"}
         }).to_list(length=50)
+        if not targets:
+            combo_targets = await db.combos.find({
+                "name": {"$regex": f"^\\s*{re.escape(clean_name)}\\s*$", "$options": "i"}
+            }).to_list(length=50)
+            for ct in combo_targets:
+                ct["_is_combo"] = True
+            targets = combo_targets
 
     seen_ids = set()
     for prod in targets:
@@ -147,6 +160,17 @@ async def check_customer_review_eligibility(
         prod = await db.products.find_one({"sku": {"$regex": f"^{re.escape(target_str)}$", "$options": "i"}})
     if not prod and target_str:
         prod = await db.products.find_one({"name": {"$regex": re.escape(target_str), "$options": "i"}})
+
+    if not prod and target_str:
+        combo = await db.combos.find_one({"id": target_str})
+        if not combo:
+            combo = await db.combos.find_one({"name": {"$regex": f"^{re.escape(target_str)}$", "$options": "i"}})
+        if not combo:
+            combo = await db.combos.find_one({"sku": {"$regex": f"^{re.escape(target_str)}$", "$options": "i"}})
+        if not combo:
+            combo = await db.combos.find_one({"name": {"$regex": re.escape(target_str), "$options": "i"}})
+        if combo:
+            prod = combo
 
     if not prod:
         return False, "product_not_found", "Product not found.", None, None

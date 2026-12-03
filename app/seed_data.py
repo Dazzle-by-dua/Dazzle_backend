@@ -200,7 +200,14 @@ DEFAULT_OFFERS = {
             "discount": "30% OFF",
             "price": 10990,
             "oldPrice": 14970,
+            "img": "product_flower_necklace.jpg",
+            "category": "combos",
+            "sku": "DBD-CB-001",
+            "inStock": True,
+            "badges": ["combo", "offer"],
+            "description": "An exquisite three-piece bridal ensemble pairing our Flower Pendant Necklace, Pearl Drop Earrings, and Delicate Chain Bracelet in signature 18K champagne gold vermeil — curated for effortless grace on your most memorable occasions.",
             "items": ["Flower Pendant Necklace", "Pearl Drop Earrings", "Delicate Chain Bracelet"],
+            "itemIds": [1, 2, 3],
             "images": ["product_flower_necklace.jpg", "product_pearl_earrings.jpg", "product_bracelet.jpg"]
         },
         {
@@ -209,7 +216,14 @@ DEFAULT_OFFERS = {
             "discount": "20% OFF",
             "price": 8540,
             "oldPrice": 10680,
+            "img": "product_ring.jpg",
+            "category": "combos",
+            "sku": "DBD-CB-002",
+            "inStock": True,
+            "badges": ["combo", "offer"],
+            "description": "Designed for refined everyday radiance, The Everyday Duo brings together our Minimal Diamond Ring and Delicate Chain Bracelet — effortless layering in warm 18K champagne gold vermeil.",
             "items": ["Minimal Diamond Ring", "Delicate Chain Bracelet"],
+            "itemIds": [4, 3],
             "images": ["product_ring.jpg", "product_bracelet.jpg"]
         },
         {
@@ -218,7 +232,14 @@ DEFAULT_OFFERS = {
             "discount": "25% OFF",
             "price": 6740,
             "oldPrice": 8980,
+            "img": "product_pearl_earrings.jpg",
+            "category": "combos",
+            "sku": "DBD-CB-003",
+            "inStock": True,
+            "badges": ["combo", "offer"],
+            "description": "Thoughtfully curated for gifting, The Gift Set pairs our luminous Pearl Drop Earrings and Minimal Diamond Ring inside a signature Dazzle by Dua luxury gift box with a personalised message card.",
             "items": ["Pearl Drop Earrings", "Minimal Diamond Ring", "Premium Gift Box & Card"],
+            "itemIds": [2, 4],
             "images": ["product_pearl_earrings.jpg", "product_ring.jpg"]
         }
     ]
