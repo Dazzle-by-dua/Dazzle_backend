@@ -435,3 +435,83 @@ async def test_combo_verified_buyer_review_eligibility():
     cb1_after = client.get("/api/offers/combos/cb1").json()
     assert cb1_after["reviews"] >= 1
     assert cb1_after["rating"] == 5.0
+
+
+def test_combo_manual_sku_persistence_and_duplicate_validation():
+    headers = get_auth_headers()
+
+    # 1. Create combo with explicit manual SKU
+    create1 = client.post("/api/offers/combos", json={
+        "name": "SKU Test Royal Set",
+        "price": 5499,
+        "oldPrice": 6999,
+        "sku": "DBD-CB-SKU1",
+        "items": ["Flower Pendant Necklace", "Pearl Drop Earrings"],
+    }, headers=headers)
+    assert create1.status_code == 201, create1.text
+    c1 = create1.json()
+    assert c1["sku"] == "DBD-CB-SKU1"
+
+    # 2. Editing other combo details without modifying SKU preserves SKU in MongoDB
+    upd_other = client.put(f"/api/offers/combos/{c1['id']}", json={
+        "name": "SKU Test Royal Set Updated",
+        "price": 5199,
+    }, headers=headers)
+    assert upd_other.status_code == 200
+    assert upd_other.json()["sku"] == "DBD-CB-SKU1"
+
+    # Also preserves SKU if blank/whitespace is sent on update
+    upd_blank_sku = client.put(f"/api/offers/combos/{c1['id']}", json={
+        "sku": "   ",
+        "description": "Updated combo notes",
+    }, headers=headers)
+    assert upd_blank_sku.status_code == 200
+    assert upd_blank_sku.json()["sku"] == "DBD-CB-SKU1"
+
+    # 3. Editing SKU manually updates it cleanly
+    upd_sku = client.put(f"/api/offers/combos/{c1['id']}", json={
+        "sku": "DBD-CB-SKU1-V2",
+    }, headers=headers)
+    assert upd_sku.status_code == 200
+    assert upd_sku.json()["sku"] == "DBD-CB-SKU1-V2"
+    fetched = client.get(f"/api/offers/combos/{c1['id']}").json()
+    assert fetched["sku"] == "DBD-CB-SKU1-V2"
+
+    # 4. Duplicate SKU rejected on create (case-insensitive) against another combo
+    dup_create = client.post("/api/offers/combos", json={
+        "name": "Duplicate SKU Combo",
+        "price": 3999,
+        "sku": "dbd-cb-sku1-v2",
+        "items": ["Flower Pendant Necklace"],
+    }, headers=headers)
+    assert dup_create.status_code == 400
+    assert "already in use" in dup_create.json()["detail"].lower()
+
+    # 5. Duplicate SKU rejected against existing product SKU
+    prods = client.get("/api/products").json()
+    existing_prod_sku = next((p.get("sku") for p in prods if p.get("sku")), None)
+    if existing_prod_sku:
+        dup_prod = client.post("/api/offers/combos", json={
+            "name": "Product SKU Collision Combo",
+            "price": 3999,
+            "sku": existing_prod_sku.lower(),
+            "items": ["Flower Pendant Necklace"],
+        }, headers=headers)
+        assert dup_prod.status_code == 400
+        assert "already in use" in dup_prod.json()["detail"].lower()
+
+    # 6. Create second combo with distinct SKU, then fail trying to change its SKU to c1's SKU
+    create2 = client.post("/api/offers/combos", json={
+        "name": "Second Unique SKU Combo",
+        "price": 4500,
+        "sku": "DBD-CB-SKU2",
+        "items": ["Minimal Diamond Ring"],
+    }, headers=headers)
+    assert create2.status_code == 201
+    c2 = create2.json()
+
+    dup_update = client.put(f"/api/offers/combos/{c2['id']}", json={
+        "sku": "DBD-CB-SKU1-V2",
+    }, headers=headers)
+    assert dup_update.status_code == 400
+    assert "already in use" in dup_update.json()["detail"].lower()

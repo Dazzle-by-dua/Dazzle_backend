@@ -1,4 +1,5 @@
 import random
+import re
 import secrets
 import datetime
 from typing import List, Optional
@@ -371,6 +372,17 @@ async def validate_coupon(payload: ValidateCouponRequest, request: Request):
     }
 
 # Combos Endpoints
+async def _ensure_unique_combo_sku(db, sku: str, exclude_combo_id: Optional[str] = None) -> None:
+    regex_query = {"sku": {"$regex": f"^{re.escape(sku)}$", "$options": "i"}}
+    combo_query = dict(regex_query)
+    if exclude_combo_id is not None:
+        combo_query["id"] = {"$ne": exclude_combo_id}
+    if await db.combos.find_one(combo_query) or await db.products.find_one(regex_query):
+        raise HTTPException(
+            status_code=400,
+            detail=f"SKU '{sku}' is already in use by another product or combo."
+        )
+
 @router.get("/combos", response_model=List[ComboOut])
 async def get_combos():
     db = get_database()
@@ -419,6 +431,15 @@ async def add_combo(payload: ComboCreate, admin: dict = Depends(get_current_admi
     if payload.stock is not None and int(payload.stock) <= 0:
         in_stock = False
 
+    clean_sku = (payload.sku or "").strip()
+    if clean_sku:
+        await _ensure_unique_combo_sku(db, clean_sku)
+    else:
+        clean_sku = f"DBD-{cid.upper()}"
+        dup_query = {"sku": {"$regex": f"^{re.escape(clean_sku)}$", "$options": "i"}}
+        if await db.combos.find_one(dup_query) or await db.products.find_one(dup_query):
+            clean_sku = f"DBD-{cid.upper()}-{secrets.token_hex(2).upper()}"
+
     doc = {
         "id": cid,
         "name": payload.name.strip(),
@@ -427,7 +448,7 @@ async def add_combo(payload: ComboCreate, admin: dict = Depends(get_current_admi
         "oldPrice": old_price,
         "img": primary_img,
         "category": (payload.category or "combos").strip() or "combos",
-        "sku": (payload.sku or f"DBD-{cid.upper()}").strip(),
+        "sku": clean_sku,
         "inStock": in_stock,
         "stock": int(payload.stock) if payload.stock is not None else None,
         "badges": list(payload.badges) if payload.badges is not None else ["combo", "offer"],
@@ -468,6 +489,13 @@ async def update_combo(combo_id: str, payload: ComboUpdate, admin: dict = Depend
     if "stock" in update_data and update_data["stock"] is not None:
         if "inStock" not in update_data:
             update_data["inStock"] = int(update_data["stock"]) > 0
+    if "sku" in update_data:
+        clean_sku = (update_data.get("sku") or "").strip() if update_data.get("sku") is not None else ""
+        if clean_sku:
+            await _ensure_unique_combo_sku(db, clean_sku, exclude_combo_id=combo_id)
+            update_data["sku"] = clean_sku
+        else:
+            update_data["sku"] = (existing.get("sku") or f"DBD-{combo_id.upper()}").strip()
     update_data["updated_at"] = now_iso
 
     if update_data:
