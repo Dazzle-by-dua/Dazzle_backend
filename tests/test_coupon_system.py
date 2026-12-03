@@ -9,10 +9,14 @@ Unit and integration tests for Dazzle by Dua coupon system:
 
 import pytest
 import asyncio
+import hmac
+import hashlib
+import uuid
 from unittest.mock import patch, MagicMock
 from starlette.testclient import TestClient
 
 from app.main import app
+from app.config import RAZORPAY_KEY_SECRET
 from app.database import get_database, init_db
 from app.delivery_rules import calculate_delivery_charge
 
@@ -124,9 +128,37 @@ def test_coupon_min_order_validation():
 # 2. Cash on Delivery (COD) Checkout with FREEDEL
 # =========================================================================
 
+def _place_verified_rzp_order_cp(payload: dict):
+    uid = uuid.uuid4().hex[:8]
+    rzp_id = f"order_cp_{uid}"
+    sec_key = RAZORPAY_KEY_SECRET or "test_secret_key"
+    rzp_req = {k: v for k, v in payload.items() if k not in ("total", "paymentMethod", "paymentStatus", "status")}
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.razorpay_service.get_razorpay_client") as mock_client:
+        mock_client.return_value.order.create.side_effect = lambda p: {
+            "id": rzp_id, "amount": p["amount"], "currency": "INR", "receipt": p.get("receipt", "R"), "status": "created"
+        }
+        res = client.post("/api/orders/razorpay/create-order", json=rzp_req)
+    if res.status_code != 200:
+        return res
+    created = res.json()
+    pay_id = f"pay_cp_{uid}"
+    sig = hmac.new(sec_key.encode("utf-8"), f"{rzp_id}|{pay_id}".encode("utf-8"), hashlib.sha256).hexdigest()
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.routers.orders.fetch_payment_details", return_value={
+             "id": pay_id, "order_id": rzp_id, "amount": created["total"], "currency": "INR", "status": "captured", "method": "upi"
+         }):
+        v_res = client.post("/api/orders/razorpay/verify", json={
+            "order_id": created["order_id"], "razorpay_order_id": rzp_id, "razorpay_payment_id": pay_id, "razorpay_signature": sig
+        })
+    return v_res
+
+
 def test_cod_order_creation_with_freedel():
     """
-    Placing a COD order with FREEDEL:
+    Placing a Razorpay order with FREEDEL (and verifying COD is rejected):
     - Product subtotal unchanged
     - Delivery fee becomes 0
     - Total equals subtotal
@@ -154,9 +186,12 @@ def test_cod_order_creation_with_freedel():
         ]
     }
 
-    resp = client.post("/api/orders", json=payload)
-    assert resp.status_code == 201
-    order = resp.json()
+    cod_resp = client.post("/api/orders", json=payload)
+    assert cod_resp.status_code == 400
+
+    resp = _place_verified_rzp_order_cp(payload)
+    assert resp.status_code == 200
+    order = resp.json()["order"]
 
     # Subtotal from trusted MongoDB database price (4990.0)
     assert order["subtotal"] == 4990.0
@@ -168,8 +203,8 @@ def test_cod_order_creation_with_freedel():
     assert order["shipping_fee"] == 0.0
     # Total must equal subtotal (4990.0 + 0.0 = 4990.0)
     assert order["total"] == 4990.0
-    assert order["paymentStatus"] == "Pending"
-    assert order["paymentMethod"] == "Cash on Delivery"
+    assert order["paymentStatus"] == "Paid"
+    assert order["paymentMethod"] == "Razorpay (UPI)"
 
 
 def test_cod_order_creation_case_and_whitespace():
@@ -185,7 +220,6 @@ def test_cod_order_creation_case_and_whitespace():
         "postal_code": "560001",
         "coupon_code": "   freedel   ",
         "total": 0.0,
-        "paymentMethod": "Cash on Delivery",
         "items": [
             {
                 "id": 1,
@@ -196,9 +230,9 @@ def test_cod_order_creation_case_and_whitespace():
         ]
     }
 
-    resp = client.post("/api/orders", json=payload)
-    assert resp.status_code == 201
-    order = resp.json()
+    resp = _place_verified_rzp_order_cp(payload)
+    assert resp.status_code == 200
+    order = resp.json()["order"]
 
     # Subtotal: 4990 * 2 = 9980
     assert order["subtotal"] == 9980.0
@@ -310,7 +344,7 @@ def test_order_rejection_on_invalid_coupon():
         ]
     }
 
-    resp = client.post("/api/orders", json=payload)
+    resp = _place_verified_rzp_order_cp(payload)
     assert resp.status_code == 400
     assert "Invalid or expired coupon" in resp.json()["detail"]
 
@@ -353,7 +387,7 @@ def test_order_rejection_when_subtotal_below_min_order():
         ]
     }
 
-    resp = client.post("/api/orders", json=payload)
+    resp = _place_verified_rzp_order_cp(payload)
     assert resp.status_code == 400
     assert "must be at least ₹10,000" in resp.json()["detail"]
 
@@ -381,9 +415,9 @@ def test_normal_order_without_coupon_pays_full_delivery():
         ]
     }
 
-    resp = client.post("/api/orders", json=payload)
-    assert resp.status_code == 201
-    order = resp.json()
+    resp = _place_verified_rzp_order_cp(payload)
+    assert resp.status_code == 200
+    order = resp.json()["order"]
 
     assert order["coupon_code"] is None
     assert order["original_delivery_charge"] == 50.0
@@ -482,9 +516,9 @@ def test_coupon_max_discount_cap_validation_and_order():
             }
         ]
     }
-    order_resp = client.post("/api/orders", json=payload)
-    assert order_resp.status_code == 201
-    order_data = order_resp.json()
+    order_resp = _place_verified_rzp_order_cp(payload)
+    assert order_resp.status_code == 200
+    order_data = order_resp.json()["order"]
     # Subtotal 4990, 20% = 998, capped at 200 discount. Delivery = 50. Total = 4990 - 200 + 50 = 4840.
     assert order_data["discount"] == 200.0
     assert order_data["total"] == 4840.0
@@ -577,8 +611,8 @@ def test_coupon_usage_limit_and_increment():
             }
         ]
     }
-    resp1 = client.post("/api/orders", json=payload)
-    assert resp1.status_code == 201
+    resp1 = _place_verified_rzp_order_cp(payload)
+    assert resp1.status_code == 200
 
     # Check coupon usedCount incremented to 1
     updated_c = asyncio.run(db.coupons.find_one({"code": "LIMITED1"}))
@@ -594,6 +628,6 @@ def test_coupon_usage_limit_and_increment():
     assert "usage limit has been reached" in resp2.json()["message"].lower()
 
     # Placing second order should be rejected
-    resp3 = client.post("/api/orders", json=payload)
+    resp3 = _place_verified_rzp_order_cp(payload)
     assert resp3.status_code == 400
     assert "usage limit" in resp3.json()["detail"].lower()

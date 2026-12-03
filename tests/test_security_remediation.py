@@ -1,7 +1,10 @@
 import pytest
 import time
+import uuid
+from unittest.mock import patch
 from starlette.testclient import TestClient
 from app.main import app
+from app.config import RAZORPAY_KEY_SECRET
 from app.database import db_manager, get_database
 from app.security import (
     create_access_token,
@@ -51,6 +54,19 @@ def get_admin_token():
     return res.json()["token"]
 
 
+def _create_rzp_draft(payload: dict):
+    uid = uuid.uuid4().hex[:8]
+    rzp_id = f"order_sec_{uid}"
+    sec_key = RAZORPAY_KEY_SECRET or "test_secret_key"
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.razorpay_service.get_razorpay_client") as mock_client:
+        mock_client.return_value.order.create.side_effect = lambda p: {
+            "id": rzp_id, "amount": p["amount"], "currency": "INR", "receipt": p.get("receipt", "R"), "status": "created"
+        }
+        return client.post("/api/orders/razorpay/create-order", json=payload)
+
+
 # ========================================================
 # 1. Price Tampering & Product Integrity Tests
 # ========================================================
@@ -60,34 +76,32 @@ def test_price_tampering_ignored_and_backend_price_enforced():
     tampered_items = [
         {"id": 1, "name": "Flower Necklace", "price": 0.01, "qty": 1}
     ]
-    res = client.post("/api/orders", json={
+    res = _create_rzp_draft({
         "customer": "Security Tester",
         "email": "sectest@example.com",
         "phone": "9876543210",
         "city": "Hyderabad",
         "state": "Telangana",
         "address": "Banjara Hills",
-        "total": 0.01,  # Client attempts to pay 1 paisa
         "items": tampered_items
     })
-    assert res.status_code == 201
-    order = res.json()
+    assert res.status_code == 200
+    data = res.json()
     # Flower necklace price is 4990.0 + Hyderabad delivery 50.0 = 5040.0
-    assert order["subtotal"] == 4990.0
-    assert order["total"] == 5040.0
-    assert order["items"][0]["price"] == 4990.0
+    assert data["subtotal"] == 4990.0
+    assert data["total"] == 5040.0
+    assert data["amount"] == 504000
 
 
 def test_reject_unknown_product_id():
     """Unknown product ID must be rejected with 400 Bad Request."""
-    res = client.post("/api/orders", json={
+    res = _create_rzp_draft({
         "customer": "Security Tester",
         "email": "sectest@example.com",
         "phone": "9876543210",
         "city": "Hyderabad",
         "state": "Telangana",
         "address": "Banjara Hills",
-        "total": 100.0,
         "items": [{"id": 999999, "name": "Fake Product", "price": 100.0, "qty": 1}]
     })
     assert res.status_code == 400
@@ -96,14 +110,13 @@ def test_reject_unknown_product_id():
 
 def test_reject_empty_order_items():
     """Empty cart / items payload must be rejected with 400 Bad Request."""
-    res = client.post("/api/orders", json={
+    res = _create_rzp_draft({
         "customer": "Security Tester",
         "email": "sectest@example.com",
         "phone": "9876543210",
         "city": "Hyderabad",
         "state": "Telangana",
         "address": "Banjara Hills",
-        "total": 100.0,
         "items": []
     })
     assert res.status_code == 400
@@ -234,18 +247,17 @@ def test_admin_2fa_setup_and_verification_lifecycle():
 def test_order_payment_status_authorization():
     """Verify GET /{order_id}/payment-status requires authorization and blocks guessing."""
     # Create an order
-    order_res = client.post("/api/orders", json={
+    order_res = _create_rzp_draft({
         "customer": "Status Tester",
         "email": "status@example.com",
         "phone": "9876543210",
         "city": "Hyderabad",
         "state": "Telangana",
         "address": "Jubilee Hills",
-        "total": 1349.0,
         "items": [{"id": 1, "qty": 1}]
     })
-    assert order_res.status_code == 201
-    order_id = order_res.json()["id"]
+    assert order_res.status_code == 200
+    order_id = order_res.json()["order_id"]
 
     # Unauthenticated attempt to view payment status of order ID without rzp credential
     res_anon = client.get(f"/api/orders/{order_id}/payment-status")
@@ -255,24 +267,23 @@ def test_order_payment_status_authorization():
     admin_token = get_admin_token()
     res_admin = client.get(f"/api/orders/{order_id}/payment-status", headers={"Authorization": f"Bearer {admin_token}"})
     assert res_admin.status_code == 200
-    assert res_admin.json()["id"] == order_id
+    assert res_admin.json()["order_id"] == order_id
 
 
 def test_payment_failure_unauthorized_rejection():
     """Unauthorized callers cannot manipulate payment failure on another order."""
     # Create an order
-    order_res = client.post("/api/orders", json={
+    order_res = _create_rzp_draft({
         "customer": "Failure Tester",
         "email": "failtest@example.com",
         "phone": "9876543210",
         "city": "Hyderabad",
         "state": "Telangana",
         "address": "Jubilee Hills",
-        "total": 1349.0,
         "items": [{"id": 1, "qty": 1}]
     })
-    assert order_res.status_code == 201
-    order_id = order_res.json()["id"]
+    assert order_res.status_code == 200
+    order_id = order_res.json()["order_id"]
 
     # Unauthenticated failure report without matching Razorpay ID -> 403 Forbidden
     res_bad = client.post("/api/orders/razorpay/payment-failed", json={
@@ -354,39 +365,59 @@ def test_customer_token_rejected_on_admin_routes():
 
 
 def test_create_order_hardcodes_processing_status_and_ignores_client_rzp_ids():
-    """Verify that a customer cannot set order status to 'Delivered' or tamper with razorpay IDs on creation."""
-    res = client.post("/api/orders", json={
+    """Verify COD/direct order creation is blocked and Razorpay draft ignores client status/rzp_id tampering."""
+    # 1. Direct COD or unverified POST /api/orders attempts must be blocked with 400
+    for method in ["Cash on Delivery", "COD", "cash", "Razorpay Online", None]:
+        body = {
+            "customer": "Tamper Tester",
+            "email": "tamper@example.com",
+            "phone": "9876543210",
+            "city": "Hyderabad",
+            "state": "Telangana",
+            "address": "Banjara Hills",
+            "total": 1000.0,
+            "items": [{"id": 1, "qty": 1}]
+        }
+        if method is not None:
+            body["paymentMethod"] = method
+        blocked = client.post("/api/orders", json=body)
+        assert blocked.status_code == 400
+
+    # 2. Razorpay create-order ignores tampered status/paymentStatus/razorpay IDs
+    res = _create_rzp_draft({
         "customer": "Tamper Tester",
         "email": "tamper@example.com",
         "phone": "9876543210",
         "city": "Hyderabad",
         "state": "Telangana",
         "address": "Banjara Hills",
-        "total": 1000.0,
         "status": "Delivered",
         "razorpay_order_id": "order_fake_bypass",
         "razorpay_payment_id": "pay_fake_bypass",
         "payment_status": "Paid",
         "items": [{"id": 1, "qty": 1}]
     })
-    assert res.status_code == 201
-    order = res.json()
-    assert order["status"] == "Processing"
+    assert res.status_code == 200
+    order_id = res.json()["order_id"]
+    admin_token = get_admin_token()
+    fetched = client.get(f"/api/orders/{order_id}", headers={"Authorization": f"Bearer {admin_token}"})
+    assert fetched.status_code == 200
+    order = fetched.json()
+    assert order["status"] == "Payment Pending"
     assert order["paymentStatus"] == "Pending"
-    assert order.get("razorpay_order_id") is None
+    assert order.get("razorpay_order_id") != "order_fake_bypass"
     assert order.get("razorpay_payment_id") is None
 
 
 def test_order_item_rejects_excessive_quantity():
     """Verify orders reject unreasonable or invalid quantities (e.g. > 100 or <= 0)."""
-    res = client.post("/api/orders", json={
+    res = _create_rzp_draft({
         "customer": "Bulk Spammer",
         "email": "bulk@example.com",
         "phone": "9876543210",
         "city": "Hyderabad",
         "state": "Telangana",
         "address": "Banjara Hills",
-        "total": 1000.0,
         "items": [{"id": 1, "qty": 101}]
     })
     assert res.status_code == 400

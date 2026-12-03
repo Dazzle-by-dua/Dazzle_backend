@@ -424,7 +424,7 @@ class OrderCreate(BaseModel):
     date: Optional[str] = None
     total: float
     status: Optional[str] = "Processing"
-    paymentMethod: Optional[str] = "Cash on Delivery"
+    paymentMethod: Optional[str] = None
     paymentStatus: Optional[str] = "Pending"
     address: Optional[str] = None
     landmark: Optional[str] = None
@@ -495,6 +495,7 @@ class RazorpayOrderCreateRequest(BaseModel):
     delivery_fee: Optional[float] = None
     notes: Optional[str] = None
     coupon_code: Optional[str] = None
+    paymentMethod: Optional[str] = None
 
 class RazorpayPaymentVerifyRequest(BaseModel):
     order_id: Optional[str] = None

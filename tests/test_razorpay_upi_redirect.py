@@ -282,24 +282,36 @@ def test_payment_status_gateway_reconciliation_for_upi_app_switch_reload():
 
 
 def test_cod_and_card_netbanking_regression():
-    """Scenario 11 & 12: COD order creation and Card/Netbanking Razorpay verification still work."""
-    # COD
-    cod_res = client.post("/api/orders", json={
+    """Scenario 11 & 12: COD checkout is blocked (400) while Card/Netbanking Razorpay verification succeeds."""
+    # COD attempts must be rejected
+    for bad_method in ["Cash on Delivery", "COD", "cod", "cash", None]:
+        payload = {
+            "customer": "Zara COD",
+            "email": "zara.cod@example.com",
+            "phone": "9876543210",
+            "city": "Hyderabad",
+            "state": "Telangana",
+            "address": "Road 1, Jubilee Hills",
+            "total": 5040.0,
+            "items": [{"id": 1, "qty": 1}]
+        }
+        if bad_method is not None:
+            payload["paymentMethod"] = bad_method
+        cod_res = client.post("/api/orders", json=payload)
+        assert cod_res.status_code == 400
+        assert "unavailable" in cod_res.json()["detail"].lower()
+
+    # Sneaking COD into /razorpay/create-order must also fail cleanly
+    rzp_cod_res = client.post("/api/orders/razorpay/create-order", json={
         "customer": "Zara COD",
         "email": "zara.cod@example.com",
-        "phone": "9876543210",
         "city": "Hyderabad",
         "state": "Telangana",
         "address": "Road 1, Jubilee Hills",
-        "total": 5040.0,
         "paymentMethod": "Cash on Delivery",
         "items": [{"id": 1, "qty": 1}]
     })
-    assert cod_res.status_code == 201
-    cod_order = cod_res.json()
-    assert cod_order["paymentMethod"] == "Cash on Delivery"
-    assert cod_order["paymentStatus"] == "Pending"
-    assert cod_order["status"] == "Processing"
+    assert rzp_cod_res.status_code == 400
 
     # Card & Netbanking
     for idx, method in enumerate(["card", "netbanking"]):

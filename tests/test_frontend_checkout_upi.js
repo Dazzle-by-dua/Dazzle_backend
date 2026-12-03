@@ -104,7 +104,8 @@ function createCheckoutHarness({ search = "", hash = "", initialCart = null, ini
     "checkout-empty", "checkout-content", "checkout-items-list",
     "ch-subtotal", "ch-total", "ch-delivery", "delivery-rate-badge",
     "summary-discount-row", "ch-discount", "summary-coupon-name",
-    "pay-card-razorpay", "pay-card-cod", "pay-choice-razorpay", "pay-choice-cod",
+    "pay-card-razorpay", "pay-choice-razorpay",
+    "delivery-note-banner",
     "place-order-btn", "place-order-btn-text", "place-order-icon",
     "payment-alert", "order-success-modal", "available-coupons-modal",
     "coupon-code-input", "apply-coupon-btn", "coupon-input-group", "coupon-applied-box",
@@ -442,35 +443,55 @@ async function run() {
     console.log("PASS: Test 5 - Reload without query params recovers paid order via payment-status");
   }
 
-  // Test 6: COD and Card popup handler regressions
+  // Test 6: COD removal, Delivery Note Banner, and Card popup handler regressions
   {
-    // COD
-    const codHarness = createCheckoutHarness({
+    // Verify COD UI is completely removed and delivery note banner is present with exact text
+    assert(!/id=["']pay-card-cod["']/i.test(checkoutHtml), "COD card must be removed from checkout.html");
+    assert(!/id=["']pay-choice-cod["']/i.test(checkoutHtml), "COD radio input must be removed from checkout.html");
+    assert(!/<span[^>]*class=["']payment-badge["'][^>]*>\s*COD\s*<\/span>/i.test(checkoutHtml), "COD footer badge must be removed from checkout.html");
+    assert(checkoutHtml.includes('id="delivery-note-banner"'), "Delivery note banner must exist");
+    assert(checkoutHtml.includes("A Note About Delivery"), "Delivery note heading missing");
+    assert(checkoutHtml.includes("We deliver your orders through trusted third-party courier and postal services. To ensure secure order processing, Cash on Delivery (COD) is currently unavailable."), "Delivery note copy missing");
+    assert(checkoutHtml.includes('href="contact.html"'), "Contact link missing inside delivery note banner");
+    assert(checkoutHtml.includes("Our team will be happy to assist you!"), "Delivery note contact sentence missing");
+    assert(checkoutHtml.includes("Thank you for shopping with Dazzle by Dua"), "Delivery note signoff missing");
+
+    // Verify programmatic COD attempt stays locked onto Razorpay and never posts to /api/orders
+    let calledCodEndpoint = false;
+    let calledRazorpayCreate = false;
+    const onlineOnlyHarness = createCheckoutHarness({
       fetchImpl: async (url) => {
         if (url.includes("/api/auth/csrf")) return { ok: true, status: 200, json: async () => ({ csrf_token: "c" }) };
         if (url.endsWith("/api/orders")) {
+          calledCodEndpoint = true;
+          return { ok: false, status: 400, json: async () => ({ detail: "COD unavailable" }) };
+        }
+        if (url.includes("/razorpay/create-order")) {
+          calledRazorpayCreate = true;
           return {
             ok: true,
-            status: 201,
+            status: 200,
             json: async () => ({
-              id: "DBD-COD-1",
-              customer: "Amina Khan",
-              total: 5040,
-              paymentMethod: "Cash on Delivery",
-              paymentStatus: "Pending",
-              items: [{ id: 1, name: "Flower Pendant Necklace", price: 4990, qty: 1 }]
+              success: true,
+              order_id: "DBD-RZP-LOCK-1",
+              razorpay_order_id: "order_lock_1",
+              amount: 504000,
+              currency: "INR",
+              key_id: "rzp_test_1",
+              total: 5040
             })
           };
         }
         return { ok: true, status: 200, json: async () => ([]) };
       }
     });
-    await codHarness.fireDOMContentLoaded();
-    codHarness.sandbox.handlePaymentMethodChange("cod");
-    await codHarness.sandbox.handlePlaceOrder({ preventDefault: () => {} });
-    assert.strictEqual(codHarness.elements["checkout-success-view"].style.display, "block");
-    assert.strictEqual(codHarness.elements["page-placed-order-method"].textContent, "Cash on Delivery");
-    assert.strictEqual(JSON.parse(codHarness.localStorage.getItem("dazzle_cart")).length, 0);
+    await onlineOnlyHarness.fireDOMContentLoaded();
+    onlineOnlyHarness.sandbox.handlePaymentMethodChange("cod");
+    assert.strictEqual(onlineOnlyHarness.elements["pay-choice-razorpay"].checked, true);
+    assert(onlineOnlyHarness.elements["place-order-btn-text"].innerHTML.includes("Pay Now"));
+    await onlineOnlyHarness.sandbox.handlePlaceOrder({ preventDefault: () => {} });
+    assert.strictEqual(calledCodEndpoint, false, "Checkout must never POST directly to /api/orders for COD");
+    assert.strictEqual(calledRazorpayCreate, true, "Checkout must route through /razorpay/create-order");
 
     // Card popup handler
     const cardHarness = createCheckoutHarness({
@@ -526,7 +547,7 @@ async function run() {
     assert.strictEqual(cardHarness.elements["checkout-success-view"].style.display, "block");
     assert.strictEqual(cardHarness.elements["page-placed-order-method"].textContent, "Credit / Debit Card");
     assert.strictEqual(cardHarness.sessionStorage.getItem("dazzle_pending_rzp_order"), null);
-    console.log("PASS: Test 6 - COD and Card popup handler regressions passed");
+    console.log("PASS: Test 6 - COD removed, Delivery Note banner verified, and Card popup handler passed");
   }
 }
 

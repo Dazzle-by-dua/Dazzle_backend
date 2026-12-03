@@ -1,8 +1,13 @@
 import asyncio
+import hmac
+import hashlib
+import uuid
 import pytest
+from unittest.mock import patch
 from starlette.testclient import TestClient
 
 from app.main import app
+from app.config import RAZORPAY_KEY_SECRET
 from app.database import init_db, reset_all_data, db_manager
 
 from tests.conftest import (
@@ -182,23 +187,61 @@ def test_categories_crud():
 def test_orders_flow():
     headers = get_auth_headers()
 
-    # Place order (storefront)
+    # Verify COD and unverified direct order creation on POST /api/orders are rejected
+    res_cod = client.post("/api/orders", json={
+        "customer": "Rania Al-Noor",
+        "email": "rania@example.com",
+        "phone": "+91 99887 76655",
+        "address": "404 Sky Towers, Worli, Mumbai",
+        "city": "Mumbai",
+        "state": "Maharashtra",
+        "total": 5080,
+        "paymentMethod": "Cash on Delivery",
+        "items": [{"id": 1, "name": "Flower Pendant Necklace", "price": 4990, "qty": 1, "variant": "18K Gold"}]
+    })
+    assert res_cod.status_code == 400
+    assert "unavailable" in res_cod.json()["detail"].lower()
+
+    # Place online Razorpay order (storefront)
     order_data = {
         "customer": "Rania Al-Noor",
         "email": "rania@example.com",
         "phone": "+91 99887 76655",
         "address": "404 Sky Towers, Worli, Mumbai",
-        "total": 4990,
-        "paymentMethod": "UPI",
+        "city": "Mumbai",
+        "state": "Maharashtra",
         "items": [
             {"id": 1, "name": "Flower Pendant Necklace", "price": 4990, "qty": 1, "variant": "18K Gold"}
         ]
     }
-    res_order = client.post("/api/orders", json=order_data)
-    assert res_order.status_code == 201
-    created_order = res_order.json()
-    order_id = created_order["id"]
+    rzp_id = f"order_api_{uuid.uuid4().hex[:8]}"
+    pay_id = f"pay_api_{uuid.uuid4().hex[:8]}"
+    sec_key = RAZORPAY_KEY_SECRET or "test_secret_key"
+    sig = hmac.new(sec_key.encode("utf-8"), f"{rzp_id}|{pay_id}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.razorpay_service.get_razorpay_client") as mock_client:
+        mock_client.return_value.order.create.side_effect = lambda p: {
+            "id": rzp_id, "amount": p["amount"], "currency": "INR", "receipt": p.get("receipt", "R"), "status": "created"
+        }
+        res_create = client.post("/api/orders/razorpay/create-order", json=order_data)
+    assert res_create.status_code == 200
+    created_data = res_create.json()
+    order_id = created_data["order_id"]
+
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.routers.orders.fetch_payment_details", return_value={
+             "id": pay_id, "order_id": rzp_id, "amount": created_data["total"], "currency": "INR", "status": "captured", "method": "upi"
+         }):
+        res_verify = client.post("/api/orders/razorpay/verify", json={
+            "order_id": order_id, "razorpay_order_id": rzp_id, "razorpay_payment_id": pay_id, "razorpay_signature": sig
+        })
+    assert res_verify.status_code == 200
+    created_order = res_verify.json()["order"]
     assert created_order["status"] == "Processing"
+    assert created_order["paymentStatus"] == "Paid"
 
     # Update status (admin)
     res_stat = client.patch(f"/api/orders/{order_id}/status", json={"status": "Shipped"}, headers=headers)

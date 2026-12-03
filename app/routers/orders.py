@@ -521,6 +521,18 @@ async def get_razorpay_public_config():
     """Return public Razorpay configuration (Key ID, mode, currency). Secret is never exposed."""
     return get_razorpay_status()
 
+def _is_disallowed_cod_method(payment_method: Optional[str]) -> bool:
+    """Return True when payment_method is blank/missing or represents Cash on Delivery / offline payment."""
+    normalized = " ".join(re.findall(r"[a-z0-9]+", str(payment_method or "").strip().lower()))
+    if not normalized:
+        return True
+    if normalized in {"cod", "cash", "cash on delivery", "pay on delivery", "offline", "cash delivery"}:
+        return True
+    if "cash on delivery" in normalized or "pay on delivery" in normalized:
+        return True
+    return "cod" in set(normalized.split())
+
+
 @router.post("/razorpay/create-order")
 async def create_razorpay_order_endpoint(
     payload: RazorpayOrderCreateRequest,
@@ -534,6 +546,12 @@ async def create_razorpay_order_endpoint(
     appears in their My Orders section immediately after payment confirmation.
     """
     await order_rate_limiter.check_request(request)
+
+    if payload.paymentMethod is not None and _is_disallowed_cod_method(payload.paymentMethod):
+        raise HTTPException(
+            status_code=400,
+            detail="Cash on Delivery (COD) is currently unavailable. Please pay online via Razorpay."
+        )
 
     if not payload.items or len(payload.items) == 0:
         raise HTTPException(status_code=400, detail="Cart is empty. Cannot create order.")
@@ -1064,95 +1082,18 @@ async def create_order(
     request: Request,
     customer: Optional[dict] = Depends(get_current_customer_optional)
 ):
-    """Standard order creation (Cash on Delivery or direct record)."""
+    """Direct and Cash on Delivery (COD) order creation is disabled; orders must be paid via Razorpay."""
     await order_rate_limiter.check_request(request)
 
-    db = get_database()
-    now = datetime.datetime.now(datetime.timezone.utc)
-    now_iso = now.isoformat()
-    formatted_date = payload.date or now.strftime("%d %b %Y")
-
-    while True:
-        order_id = f"DBD-{now.year}-{secrets.token_hex(3).upper()}"
-        if not await db.orders.find_one({"id": order_id}):
-            break
-
-    # Authoritative calculation of trusted total and location-based delivery fee
-    if not payload.items or len(payload.items) == 0:
+    if _is_disallowed_cod_method(payload.paymentMethod):
         raise HTTPException(
             status_code=400,
-            detail="Order must contain at least one item. Cart is empty."
+            detail="Cash on Delivery (COD) is currently unavailable. Please pay online via Razorpay."
         )
-
-    trusted_total, subtotal, discount, verified_items, shipping_fee, delivery_info, coupon_meta = await calculate_trusted_order_total(
-        db=db,
-        items=payload.items,
-        coupon_code=payload.coupon_code,
-        city=payload.city,
-        state=payload.state,
-        address=payload.address
+    raise HTTPException(
+        status_code=400,
+        detail="Direct unverified order creation is unavailable. Please complete online payment via Razorpay checkout."
     )
-    items_dict_list = verified_items
-
-    # Standard storefront order creation (e.g. Cash on Delivery) must always default to Pending.
-    # Never mark orders as Paid without cryptographic gateway verification.
-    pay_status = "Pending"
-
-    doc = {
-        "id": order_id,
-        "customer": payload.customer,
-        "email": payload.email,
-        "phone": payload.phone or "",
-        "date": formatted_date,
-        "total": trusted_total,
-        "subtotal": subtotal,
-        "discount": discount,
-        "shipping_fee": shipping_fee,
-        "delivery_fee": shipping_fee,
-        "original_delivery_charge": coupon_meta["original_delivery_charge"],
-        "final_delivery_charge": coupon_meta["final_delivery_charge"],
-        "delivery_discount": coupon_meta["delivery_discount"],
-        "coupon_code": coupon_meta["coupon_code"],
-        "delivery_location_type": delivery_info["rate_type"],
-        "city": delivery_info["city"],
-        "state": delivery_info["state"],
-        "status": "Processing",
-        "paymentMethod": payload.paymentMethod or "Cash on Delivery",
-        "paymentStatus": pay_status,
-        "address": payload.address or "",
-        "landmark": payload.landmark or "",
-        "postal_code": payload.postal_code,
-        "items": items_dict_list,
-        "razorpay_order_id": None,
-        "razorpay_payment_id": None,
-        "currency": "INR",
-        "notes": payload.notes,
-        "is_guest": not bool(customer),
-        "customer_id": str(customer.get("id")) if customer else None,
-        "customer_email": customer.get("email").strip().lower() if (customer and customer.get("email")) else None,
-        "created_at": now_iso,
-        "updated_at": now_iso
-    }
-    await db.orders.insert_one(doc)
-
-    # Reduce product stock and record coupon usage for confirmed COD order
-    try:
-        await reduce_order_inventory(doc, db)
-    except Exception as stock_err:
-        logger.warning(f"Failed to deduct inventory for COD Order #{order_id}: {stock_err}")
-
-    try:
-        await record_coupon_usage(doc, db)
-    except Exception as cp_err:
-        logger.warning(f"Failed to record coupon usage for COD Order #{order_id}: {cp_err}")
-
-    try:
-        from app.resend_service import send_new_order_admin_notification
-        await send_new_order_admin_notification(doc, db)
-    except Exception as notify_err:
-        logger.warning(f"Resend notification error for order {order_id}: {notify_err}")
-
-    return clean_doc(doc)
 
 @router.patch("/{order_id}/status", response_model=OrderOut)
 async def update_order_status(order_id: str, payload: OrderStatusUpdate, admin: dict = Depends(get_current_admin)):

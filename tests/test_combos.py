@@ -1,6 +1,7 @@
 import datetime
 import hashlib
 import hmac
+import uuid
 import pytest
 from unittest.mock import patch
 from starlette.testclient import TestClient
@@ -49,6 +50,46 @@ def compute_payment_signature(rzp_order_id: str, rzp_payment_id: str, secret: st
     sec = secret or RAZORPAY_KEY_SECRET or "test_secret_key"
     msg = f"{rzp_order_id}|{rzp_payment_id}".encode("utf-8")
     return hmac.new(sec.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _create_rzp_order_for_test(payload: dict, headers: dict = None, verify: bool = False):
+    uid = uuid.uuid4().hex[:8]
+    rzp_order_id = f"order_combo_{uid}"
+    sec_key = RAZORPAY_KEY_SECRET or "test_secret_key"
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.razorpay_service.get_razorpay_client") as mock_client:
+        mock_client.return_value.order.create.side_effect = lambda p: {
+            "id": rzp_order_id,
+            "amount": p["amount"],
+            "currency": "INR",
+            "receipt": p.get("receipt", f"RCPT-{uid}"),
+            "status": "created"
+        }
+        res = client.post("/api/orders/razorpay/create-order", json=payload, headers=headers or {})
+    if res.status_code != 200 or not verify:
+        return res
+    created = res.json()
+    pay_id = f"pay_combo_{uid}"
+    sig = compute_payment_signature(rzp_order_id, pay_id, sec_key)
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.routers.orders.fetch_payment_details", return_value={
+             "id": pay_id,
+             "order_id": rzp_order_id,
+             "amount": created["total"],
+             "currency": "INR",
+             "status": "captured",
+             "method": "upi"
+         }):
+        v_res = client.post("/api/orders/razorpay/verify", json={
+            "order_id": created["order_id"],
+            "razorpay_order_id": rzp_order_id,
+            "razorpay_payment_id": pay_id,
+            "razorpay_signature": sig
+        })
+    assert v_res.status_code == 200, v_res.text
+    return v_res
 
 
 def test_get_combos_and_single_combo_by_id():
@@ -157,13 +198,11 @@ def test_cod_combo_order_enforces_server_price_and_preserves_metadata():
         "address": "Banjara Hills, Road No 12",
         "city": "Hyderabad",
         "state": "Telangana",
-        "postal_code": "500034",
-        "paymentMethod": "Cash on Delivery",
-        "total": 2.0
+        "postal_code": "500034"
     }
-    res = client.post("/api/orders", json=payload)
-    assert res.status_code == 201
-    order = res.json()
+    res = _create_rzp_order_for_test(payload, verify=True)
+    assert res.status_code == 200
+    order = res.json()["order"]
 
     assert len(order["items"]) == 1
     item = order["items"][0]
@@ -271,30 +310,26 @@ def test_combo_and_component_availability_and_stock_validation():
 
     # 1. Combo marked out of stock blocks checkout
     assert client.patch("/api/offers/combos/cb2/stock", json={"inStock": False}, headers=headers).status_code == 200
-    oos_res = client.post("/api/orders", json={
+    oos_res = _create_rzp_order_for_test({
         "items": [{"id": "cb2", "qty": 1}],
         "customer": "Sara",
         "email": "sara@example.com",
-        "total": 8590.0,
         "address": "Hyderabad, Telangana",
         "city": "Hyderabad",
-        "state": "Telangana",
-        "paymentMethod": "Cash on Delivery"
+        "state": "Telangana"
     })
     assert oos_res.status_code == 400
     assert "out of stock" in oos_res.json()["detail"].lower()
 
     # 2. Component product (#2 Pearl Drop Earrings, inside cb1) out of stock blocks cb1
     assert client.put("/api/products/2", json={"inStock": False}, headers=headers).status_code == 200
-    comp_oos_res = client.post("/api/orders", json={
+    comp_oos_res = _create_rzp_order_for_test({
         "items": [{"id": "cb1", "qty": 1}],
         "customer": "Sara",
         "email": "sara@example.com",
-        "total": 11040.0,
         "address": "Hyderabad, Telangana",
         "city": "Hyderabad",
-        "state": "Telangana",
-        "paymentMethod": "Cash on Delivery"
+        "state": "Telangana"
     })
     assert comp_oos_res.status_code == 400
     assert "out of stock" in comp_oos_res.json()["detail"].lower()
@@ -310,30 +345,26 @@ def test_combo_and_component_availability_and_stock_validation():
         "inStock": True
     }, headers=headers).json()
 
-    over_res = client.post("/api/orders", json={
+    over_res = _create_rzp_order_for_test({
         "items": [{"id": limited["id"], "qty": 2}],
         "customer": "Sara",
         "email": "sara@example.com",
-        "total": 11050.0,
         "address": "Hyderabad, Telangana",
         "city": "Hyderabad",
-        "state": "Telangana",
-        "paymentMethod": "Cash on Delivery"
+        "state": "Telangana"
     })
     assert over_res.status_code == 400
     assert "insufficient stock" in over_res.json()["detail"].lower()
 
-    ok_res = client.post("/api/orders", json={
+    ok_res = _create_rzp_order_for_test({
         "items": [{"id": limited["id"], "qty": 1}],
         "customer": "Sara",
         "email": "sara@example.com",
-        "total": 5550.0,
         "address": "Hyderabad, Telangana",
         "city": "Hyderabad",
-        "state": "Telangana",
-        "paymentMethod": "Cash on Delivery"
-    })
-    assert ok_res.status_code == 201
+        "state": "Telangana"
+    }, verify=True)
+    assert ok_res.status_code == 200
 
     after_combo = client.get(f"/api/offers/combos/{limited['id']}").json()
     assert after_combo["stock"] == 0
@@ -348,7 +379,7 @@ def test_combo_with_coupon_and_mixed_cart():
     expected_discount = round(expected_subtotal * 0.20, 2)
     expected_total = round(expected_subtotal - expected_discount + 50.0, 2)
 
-    res = client.post("/api/orders", json={
+    res = _create_rzp_order_for_test({
         "items": [
             {"id": 4, "qty": 1},
             {"id": "cb3", "price": 1.0, "qty": 1}
@@ -359,12 +390,10 @@ def test_combo_with_coupon_and_mixed_cart():
         "address": "Jubilee Hills",
         "city": "Hyderabad",
         "state": "Telangana",
-        "coupon_code": "COMBO20",
-        "paymentMethod": "Cash on Delivery",
-        "total": 1.0
-    })
-    assert res.status_code == 201
-    order = res.json()
+        "coupon_code": "COMBO20"
+    }, verify=True)
+    assert res.status_code == 200
+    order = res.json()["order"]
     assert order["subtotal"] == expected_subtotal
     assert order["discount"] == expected_discount
     assert order["delivery_fee"] == 50.0
@@ -401,19 +430,17 @@ async def test_combo_verified_buyer_review_eligibility():
         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
     })
 
-    order_res = client.post("/api/orders", json={
+    order_res = _create_rzp_order_for_test({
         "items": [{"id": "cb1", "qty": 1}],
         "customer": cust_name,
         "email": cust_email,
         "phone": "+91 99999 00000",
         "address": "Hyderabad, Telangana",
         "city": "Hyderabad",
-        "state": "Telangana",
-        "paymentMethod": "Cash on Delivery",
-        "total": 11040.0
-    }, headers=cust_headers)
-    assert order_res.status_code == 201
-    order_id = order_res.json()["id"]
+        "state": "Telangana"
+    }, headers=cust_headers, verify=True)
+    assert order_res.status_code == 200
+    order_id = order_res.json()["order"]["id"]
 
     # Mark delivered
     st_res = client.patch(f"/api/orders/{order_id}/status", json={"status": "Delivered"}, headers=admin_headers)
@@ -537,7 +564,7 @@ def test_combo_remove_product_syncs_itemids_images_and_checkout():
 
     # Mark p1 out of stock; while p1 is in combo, checkout is blocked
     assert client.patch(f"/api/products/{p1['id']}/stock", json={"inStock": False}, headers=headers).status_code == 200
-    blocked_order = client.post("/api/orders", json={
+    blocked_order = _create_rzp_order_for_test({
         "customer": "Combo Removal Tester",
         "email": "combo-rem@example.com",
         "phone": "+91 9876543210",
@@ -545,8 +572,6 @@ def test_combo_remove_product_syncs_itemids_images_and_checkout():
         "city": "Hyderabad",
         "state": "Telangana",
         "postal_code": "500034",
-        "paymentMethod": "Cash on Delivery",
-        "total": 3000.0,
         "items": [{"id": cb["id"], "qty": 1}],
     })
     assert blocked_order.status_code == 400
@@ -563,7 +588,7 @@ def test_combo_remove_product_syncs_itemids_images_and_checkout():
     assert updated["oldPrice"] == float(p2["price"])
 
     # Now checkout succeeds because out-of-stock p1 is no longer in the combo
-    ok_order = client.post("/api/orders", json={
+    ok_order = _create_rzp_order_for_test({
         "customer": "Combo Removal Tester",
         "email": "combo-rem@example.com",
         "phone": "+91 9876543210",
@@ -571,11 +596,9 @@ def test_combo_remove_product_syncs_itemids_images_and_checkout():
         "city": "Hyderabad",
         "state": "Telangana",
         "postal_code": "500034",
-        "paymentMethod": "Cash on Delivery",
-        "total": 3000.0,
         "items": [{"id": cb["id"], "qty": 1}],
-    })
-    assert ok_order.status_code == 201, ok_order.text
+    }, verify=True)
+    assert ok_order.status_code == 200, ok_order.text
 
     # 2. Removing an item via PUT /api/offers/combos/{id} without itemIds also re-syncs itemIds & img cleanly
     put_res = client.put(f"/api/offers/combos/{cb['id']}", json={

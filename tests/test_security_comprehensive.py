@@ -27,6 +27,17 @@ from tests.conftest import TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD, TEST_ADMIN_USE
 client = TestClient(app)
 
 
+def _create_rzp_draft_sec(payload: dict, headers: dict = None):
+    uid = uuid.uuid4().hex[:8]
+    mock_rzp = {"id": f"order_sec_{uid}", "amount": 504000, "currency": "INR", "status": "created"}
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_ID", "rzp_test_key"), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", "rzp_test_sec"), \
+         patch("app.razorpay_service.get_razorpay_client") as mock_cli:
+        mock_cli.return_value.order.create.return_value = mock_rzp
+        return client.post("/api/orders/razorpay/create-order", json=payload, headers=headers or {})
+
+
 @pytest.fixture(autouse=True)
 def setup_and_reset():
     asyncio.run(init_db())
@@ -337,15 +348,13 @@ def test_order_rejects_oversold_numeric_stock_and_invalid_variant():
     assert r_upd.status_code == 200
 
     # Request qty 3 (> stock 2) -> 400
-    r_over = client.post(
-        "/api/orders",
-        json={
+    r_over = _create_rzp_draft_sec(
+        {
             "customer": "Tester",
             "email": "tester@example.com",
             "address": "Banjara Hills, Hyderabad, Telangana",
             "city": "Hyderabad",
             "state": "Telangana",
-            "total": 1.0,
             "items": [{"id": 1, "name": "Test", "price": 1.0, "qty": 3}],
         },
     )
@@ -353,15 +362,13 @@ def test_order_rejects_oversold_numeric_stock_and_invalid_variant():
     assert "stock" in r_over.json()["detail"].lower()
 
     # Out-of-stock variant -> 400
-    r_var = client.post(
-        "/api/orders",
-        json={
+    r_var = _create_rzp_draft_sec(
+        {
             "customer": "Tester",
             "email": "tester@example.com",
             "address": "Banjara Hills, Hyderabad, Telangana",
             "city": "Hyderabad",
             "state": "Telangana",
-            "total": 1.0,
             "items": [{"id": 1, "name": "Test", "price": 1.0, "qty": 1, "variant": "SoldOut Silver"}],
         },
     )
@@ -369,15 +376,13 @@ def test_order_rejects_oversold_numeric_stock_and_invalid_variant():
     assert "out of stock" in r_var.json()["detail"].lower()
 
     # HTML/XSS variant payload -> 400
-    r_xss_var = client.post(
-        "/api/orders",
-        json={
+    r_xss_var = _create_rzp_draft_sec(
+        {
             "customer": "Tester",
             "email": "tester@example.com",
             "address": "Banjara Hills, Hyderabad, Telangana",
             "city": "Hyderabad",
             "state": "Telangana",
-            "total": 1.0,
             "items": [{"id": 1, "name": "Test", "price": 1.0, "qty": 1, "variant": "<img src=x onerror=alert(1)>"}],
         },
     )
@@ -543,21 +548,19 @@ def test_customer_order_isolation_idor():
     tok_a, _, _ = _register_and_login_customer("a_idor@example.com", "Cust A")
     tok_b, _, _ = _register_and_login_customer("b_idor@example.com", "Cust B")
 
-    res_create = client.post(
-        "/api/orders",
-        json={
+    res_create = _create_rzp_draft_sec(
+        {
             "customer": "Cust A",
             "email": "a_idor@example.com",
             "city": "Hyderabad",
             "state": "Telangana",
             "address": "Jubilee Hills",
-            "total": 1.0,
             "items": [{"id": 1, "name": "Test", "price": 1.0, "qty": 1}],
         },
         headers={"Authorization": f"Bearer {tok_a}"},
     )
-    assert res_create.status_code == 201
-    oid = res_create.json()["id"]
+    assert res_create.status_code == 200
+    oid = res_create.json()["order_id"]
 
     assert client.get(f"/api/orders/{oid}", headers={"Authorization": f"Bearer {tok_a}"}).status_code == 200
     assert client.get(f"/api/orders/{oid}", headers={"Authorization": f"Bearer {tok_b}"}).status_code == 403
@@ -623,3 +626,95 @@ def test_upload_folder_allowlist_and_exif_stripping():
     from app.routers.media import sanitize_and_reencode_image
     cleaned = sanitize_and_reencode_image(raw_jpg, "jpg")
     assert b"EXIF_SECRET_PAYLOAD_12345" not in cleaned
+
+
+def test_cod_rejected_and_historical_paid_orders_preserved():
+    """COD & direct unpaid order creation are blocked while existing paid/historical orders remain intact."""
+    tok_cust, _, cust_user = _register_and_login_customer("history_keep@example.com", "History Keep")
+    cust_id = cust_user["id"]
+    cust_email = cust_user["email"]
+    admin_tok, _ = _admin_login()
+
+    # Seed existing paid Razorpay order + historical legacy COD order
+    async def _seed_history():
+        db = get_database()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        await db.orders.insert_one({
+            "id": "DBD-HIST-PAID-01",
+            "customer": "History Keep",
+            "email": cust_email,
+            "customer_id": cust_id,
+            "customer_email": cust_email,
+            "is_guest": False,
+            "total": 5040.0,
+            "status": "Delivered",
+            "paymentMethod": "Razorpay (UPI)",
+            "paymentStatus": "Paid",
+            "razorpay_order_id": "order_hist_paid_1",
+            "razorpay_payment_id": "pay_hist_paid_1",
+            "items": [{"id": 1, "name": "Flower Pendant Necklace", "price": 4990.0, "qty": 1}],
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        })
+        await db.orders.insert_one({
+            "id": "DBD-HIST-COD-01",
+            "customer": "History Keep",
+            "email": cust_email,
+            "customer_id": cust_id,
+            "customer_email": cust_email,
+            "is_guest": False,
+            "total": 4040.0,
+            "status": "Shipped",
+            "paymentMethod": "Cash on Delivery",
+            "paymentStatus": "Pending",
+            "items": [{"id": 2, "name": "Pearl Drop Earrings", "price": 3990.0, "qty": 1}],
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        })
+
+    asyncio.run(_seed_history())
+
+    # Reject all COD & unverified direct /api/orders payloads
+    for method in ["Cash on Delivery", "COD", "c.o.d", "cash", "Pay on Delivery", "UPI", ""]:
+        r_block = client.post("/api/orders", json={
+            "customer": "COD Attempt",
+            "email": cust_email,
+            "city": "Hyderabad",
+            "state": "Telangana",
+            "address": "Banjara Hills",
+            "total": 5040.0,
+            "paymentMethod": method,
+            "items": [{"id": 1, "qty": 1}],
+        })
+        assert r_block.status_code == 400
+
+    # Also reject COD passed in /razorpay/create-order
+    r_rzp_cod = client.post("/api/orders/razorpay/create-order", json={
+        "customer": "COD Attempt",
+        "email": cust_email,
+        "city": "Hyderabad",
+        "state": "Telangana",
+        "address": "Banjara Hills",
+        "paymentMethod": "COD",
+        "items": [{"id": 1, "qty": 1}],
+    })
+    assert r_rzp_cod.status_code == 400
+
+    # Customer order history & admin view preserve existing paid + historical COD orders cleanly
+    cust_orders = client.get("/api/customer/orders", headers={"Authorization": f"Bearer {tok_cust}"})
+    assert cust_orders.status_code == 200
+    hist_ids = {o["id"] for o in cust_orders.json()}
+    assert {"DBD-HIST-PAID-01", "DBD-HIST-COD-01"}.issubset(hist_ids)
+
+    admin_paid = client.get("/api/orders/DBD-HIST-PAID-01", headers={"Authorization": f"Bearer {admin_tok}"})
+    assert admin_paid.status_code == 200
+    assert admin_paid.json()["paymentStatus"] == "Paid"
+    assert admin_paid.json()["status"] == "Delivered"
+
+    admin_patch = client.patch(
+        "/api/orders/DBD-HIST-COD-01/status",
+        json={"status": "Delivered"},
+        headers={"Authorization": f"Bearer {admin_tok}"},
+    )
+    assert admin_patch.status_code == 200
+    assert admin_patch.json()["paymentStatus"] == "Paid"

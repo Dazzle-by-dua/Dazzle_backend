@@ -3,6 +3,7 @@ import hmac
 import hashlib
 import json
 import time
+import uuid
 import asyncio
 import pytest
 from unittest.mock import patch, MagicMock
@@ -180,23 +181,67 @@ def test_missing_optional_fields_handled_gracefully():
 # 2. End-to-End API Integration & Lifecycle Tests
 # =========================================================================
 
+def _create_and_verify_rzp_order_for_notify(payload: dict):
+    uid = uuid.uuid4().hex[:8]
+    rzp_id = f"order_ntf_{uid}"
+    pay_id = f"pay_ntf_{uid}"
+    sec_key = RAZORPAY_KEY_SECRET or "test_secret_key"
+    sig = compute_payment_signature(rzp_id, pay_id, sec_key)
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.razorpay_service.get_razorpay_client") as mock_client:
+        mock_client.return_value.order.create.side_effect = lambda p: {
+            "id": rzp_id, "amount": p["amount"], "currency": "INR", "receipt": p.get("receipt", "R"), "status": "created"
+        }
+        create_res = client.post("/api/orders/razorpay/create-order", json=payload)
+    assert create_res.status_code == 200, create_res.text
+    created = create_res.json()
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.routers.orders.fetch_payment_details", return_value={
+             "id": pay_id, "order_id": rzp_id, "amount": created["total"], "currency": "INR", "status": "captured", "method": "upi"
+         }):
+        v_res = client.post("/api/orders/razorpay/verify", json={
+            "order_id": created["order_id"],
+            "razorpay_order_id": rzp_id,
+            "razorpay_payment_id": pay_id,
+            "razorpay_signature": sig
+        })
+    assert v_res.status_code == 200, v_res.text
+    return v_res.json()["order"]
+
+
 def test_cod_order_placement_triggers_resend_notification():
     with patch("resend.Emails.send") as mock_send, \
          patch("app.resend_service.RESEND_API_KEY", "re_test_key_12345"), \
          patch("app.resend_service.ADMIN_EMAIL", "owner@dazzlebydua.com"), \
          patch("app.resend_service.RESEND_FROM_EMAIL", "orders@dazzlebydua.com"):
 
-        mock_send.return_value = {"id": "msg_resend_mock_cod_123"}
+        mock_send.return_value = {"id": "msg_resend_mock_rzp_123"}
 
-        payload = {
-            "id": "DBD-COD-TEST-01",
+        # COD must be blocked cleanly without triggering any notification
+        cod_res = client.post("/api/orders", json={
             "customer": "Fatima Zahra",
             "email": "fatima@example.com",
             "phone": "+91 91234 56789",
             "address": "12 Lotus Lane, Bandra West, Mumbai - 400050",
-            "total": 4990.0,
+            "city": "Mumbai",
+            "state": "Maharashtra",
+            "total": 5080.0,
             "paymentMethod": "Cash on Delivery",
-            "paymentStatus": "Pending",
+            "items": [{"id": 1, "name": "Flower Pendant Necklace", "price": 4990.0, "qty": 1, "variant": "Champagne Gold"}]
+        })
+        assert cod_res.status_code == 400
+        assert mock_send.call_count == 0
+
+        # Verified Razorpay order sends notification once verified
+        payload = {
+            "customer": "Fatima Zahra",
+            "email": "fatima@example.com",
+            "phone": "+91 91234 56789",
+            "address": "12 Lotus Lane, Bandra West, Mumbai - 400050",
+            "city": "Mumbai",
+            "state": "Maharashtra",
             "notes": "Fragile jewellery, please handle with care.",
             "items": [
                 {
@@ -209,9 +254,7 @@ def test_cod_order_placement_triggers_resend_notification():
             ]
         }
 
-        res = client.post("/api/orders", json=payload)
-        assert res.status_code == 201
-        order_data = res.json()
+        order_data = _create_and_verify_rzp_order_for_notify(payload)
         order_id = order_data["id"]
         assert order_id.startswith("DBD-")
 
@@ -224,13 +267,13 @@ def test_cod_order_placement_triggers_resend_notification():
         assert f"Order #{order_id}" in call_args["subject"]
         assert "Fatima Zahra" in call_args["html"]
         assert "Flower Pendant Necklace" in call_args["html"]
-        assert "PAYMENT PENDING" in call_args["html"]
-        assert "Cash on Delivery" in call_args["html"]
+        assert "PAID & VERIFIED" in call_args["html"]
+        assert "Razorpay (UPI)" in call_args["html"]
         assert "product-details.html?id=1" in call_args["html"]
 
 
 def test_resend_failure_does_not_abort_order_creation():
-    """If Resend API errors or times out, the customer order must still be successfully created."""
+    """If Resend API errors or times out, verified online order creation must still succeed."""
     with patch("resend.Emails.send") as mock_send, \
          patch("app.resend_service.RESEND_API_KEY", "re_test_key_12345"), \
          patch("app.resend_service.ADMIN_EMAIL", "owner@dazzlebydua.com"):
@@ -238,14 +281,12 @@ def test_resend_failure_does_not_abort_order_creation():
         mock_send.side_effect = Exception("Resend API rate limit or network timeout")
 
         payload = {
-            "id": "DBD-FAILSAFE-01",
             "customer": "Priya Sharma",
             "email": "priya@example.com",
             "phone": "+91 99887 76655",
             "address": "45 Park Street, Kolkata - 700016",
-            "total": 3990.0,
-            "paymentMethod": "Cash on Delivery",
-            "paymentStatus": "Pending",
+            "city": "Kolkata",
+            "state": "West Bengal",
             "items": [
                 {
                     "id": 2,
@@ -256,10 +297,8 @@ def test_resend_failure_does_not_abort_order_creation():
             ]
         }
 
-        # Order creation must succeed with HTTP 201 despite Resend failure
-        res = client.post("/api/orders", json=payload)
-        assert res.status_code == 201
-        created_id = res.json()["id"]
+        order_data = _create_and_verify_rzp_order_for_notify(payload)
+        created_id = order_data["id"]
         assert created_id.startswith("DBD-")
 
         # Check DB to verify order exists and error was recorded
@@ -525,7 +564,7 @@ def test_duplicate_razorpay_webhook_events_handled_idempotently():
 
 
 def test_accurate_payment_status_cod_vs_razorpay():
-    """Verify COD is marked PAYMENT PENDING, unverified online orders cannot fake Paid, and verified orders show PAID."""
+    """Verify COD and unverified direct online orders are rejected, while verified Razorpay orders show PAID & VERIFIED."""
     with patch("resend.Emails.send") as mock_send, \
          patch("app.resend_service.RESEND_API_KEY", "re_test_key_status"), \
          patch("app.resend_service.ADMIN_EMAIL", "owner@dazzlebydua.com"), \
@@ -535,7 +574,7 @@ def test_accurate_payment_status_cod_vs_razorpay():
 
         mock_send.return_value = {"id": "msg_status_test_001"}
 
-        # 1. COD Order: Must show "PAYMENT PENDING" and be saved with paymentStatus: "Pending"
+        # 1. COD order attempt is rejected (400), historical COD order template remains accurate for history emails
         cod_payload = {
             "id": "DBD-COD-STATUS-01",
             "customer": "Ananya Roy",
@@ -549,14 +588,13 @@ def test_accurate_payment_status_cod_vs_razorpay():
             "items": [{"id": 1, "name": "Earrings", "price": 2990.0, "qty": 1}]
         }
         res_cod = client.post("/api/orders", json=cod_payload)
-        assert res_cod.status_code == 201
-        assert res_cod.json()["paymentStatus"] == "Pending"
+        assert res_cod.status_code == 400
 
-        cod_call_args = mock_send.call_args[0][0]
-        assert "PAYMENT PENDING" in cod_call_args["html"]
-        assert "PAID & VERIFIED" not in cod_call_args["html"]
+        legacy_cod_email = generate_order_email_content(cod_payload)
+        assert "PAYMENT PENDING" in legacy_cod_email["html"]
+        assert "PAID & VERIFIED" not in legacy_cod_email["html"]
 
-        # 2. Storefront attempt trying to inject "Paid" without signature: Must be forced to "Pending"
+        # 2. Storefront attempt trying to bypass Razorpay by directly posting "Paid" to /api/orders is rejected (400)
         fake_online_payload = {
             "id": "DBD-FAKE-ONLINE-01",
             "customer": "Unverified User",
@@ -566,16 +604,12 @@ def test_accurate_payment_status_cod_vs_razorpay():
             "city": "Hyderabad",
             "state": "Telangana",
             "paymentMethod": "Razorpay Online",
-            "paymentStatus": "Paid",  # Attacker attempts to bypass payment
+            "paymentStatus": "Paid",
             "items": [{"id": 1, "name": "Earrings", "price": 4990.0, "qty": 1}]
         }
         res_fake = client.post("/api/orders", json=fake_online_payload)
-        assert res_fake.status_code == 201
-        assert res_fake.json()["paymentStatus"] == "Pending"
-
-        fake_call_args = mock_send.call_args[0][0]
-        assert "PAYMENT PENDING" in fake_call_args["html"]
-        assert "PAID & VERIFIED" not in fake_call_args["html"]
+        assert res_fake.status_code == 400
+        assert mock_send.call_count == 0
 
         # 3. Cryptographically Verified Razorpay Order: Must show "PAID & VERIFIED"
         async def _setup_verified():
@@ -620,7 +654,7 @@ def test_accurate_payment_status_cod_vs_razorpay():
 
 
 def test_landmark_in_cod_order_and_resend_email():
-    """Verify landmark is stored in MongoDB and transmitted in email notifications."""
+    """Verify landmark is stored in MongoDB and transmitted in email notifications for verified orders."""
     with patch("resend.Emails.send") as mock_send, \
          patch("app.resend_service.RESEND_API_KEY", "re_test_key_landmark"), \
          patch("app.resend_service.ADMIN_EMAIL", "owner@dazzlebydua.com"):
@@ -628,21 +662,17 @@ def test_landmark_in_cod_order_and_resend_email():
         mock_send.return_value = {"id": "msg_landmark_test_001"}
 
         order_payload = {
-            "id": "DBD-LANDMARK-01",
             "customer": "Zainab Sheikh",
             "email": "zainab@example.com",
             "phone": "+91 98123 45678",
             "address": "Flat 301, Lakeview Tower, Indiranagar, Bangalore",
             "landmark": "Opposite Metro Pillar 142",
-            "total": 4990.0,
-            "paymentMethod": "Cash on Delivery",
-            "paymentStatus": "Pending",
+            "city": "Bengaluru",
+            "state": "Karnataka",
             "items": [{"id": 1, "name": "Flower Pendant Necklace", "price": 4990.0, "qty": 1}]
         }
 
-        res = client.post("/api/orders", json=order_payload)
-        assert res.status_code == 201
-        order_data = res.json()
+        order_data = _create_and_verify_rzp_order_for_notify(order_payload)
         created_id = order_data["id"]
         assert created_id.startswith("DBD-")
         assert order_data["landmark"] == "Opposite Metro Pillar 142"

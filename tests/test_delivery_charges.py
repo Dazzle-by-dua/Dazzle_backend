@@ -9,11 +9,16 @@ Comprehensive unit and integration tests for location-based fixed delivery charg
 - Exact parity between Cash on Delivery and Razorpay orders
 """
 
+import asyncio
+import hmac
+import hashlib
+import uuid
 import pytest
 from unittest.mock import patch, MagicMock
 from starlette.testclient import TestClient
 
 from app.main import app
+from app.config import RAZORPAY_KEY_SECRET
 from app.database import get_database, init_db
 from app.delivery_rules import calculate_delivery_charge
 
@@ -205,27 +210,48 @@ def test_public_delivery_charge_api_endpoint():
 # 3. Order Integration: Server Calculates Fee & Ignores Client Manipulation
 # =========================================================================
 
+def _place_verified_rzp_order(payload: dict):
+    uid = uuid.uuid4().hex[:8]
+    rzp_id = f"order_del_{uid}"
+    sec_key = RAZORPAY_KEY_SECRET or "test_secret_key"
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.razorpay_service.get_razorpay_client") as mock_client:
+        mock_client.return_value.order.create.side_effect = lambda p: {
+            "id": rzp_id, "amount": p["amount"], "currency": "INR", "receipt": p.get("receipt", "R"), "status": "created"
+        }
+        res = client.post("/api/orders/razorpay/create-order", json=payload)
+    assert res.status_code == 200, res.text
+    created = res.json()
+    pay_id = f"pay_del_{uid}"
+    sig = hmac.new(sec_key.encode("utf-8"), f"{rzp_id}|{pay_id}".encode("utf-8"), hashlib.sha256).hexdigest()
+    with patch("app.razorpay_service.is_razorpay_configured", return_value=True), \
+         patch("app.razorpay_service.RAZORPAY_KEY_SECRET", sec_key), \
+         patch("app.routers.orders.fetch_payment_details", return_value={
+             "id": pay_id, "order_id": rzp_id, "amount": created["total"], "currency": "INR", "status": "captured", "method": "upi"
+         }):
+        v_res = client.post("/api/orders/razorpay/verify", json={
+            "order_id": created["order_id"], "razorpay_order_id": rzp_id, "razorpay_payment_id": pay_id, "razorpay_signature": sig
+        })
+    assert v_res.status_code == 200, v_res.text
+    return v_res.json()["order"]
+
+
 def test_cod_order_creation_enforces_location_delivery_fee_ignoring_tampering():
     # Item 1 true price = 4990 in DB
-    # Client tries to send fake delivery_fee 0.0 and fake total 100.0 for Hyderabad
+    # Client tries to send fake delivery_fee 0.0 for Hyderabad
     payload_hyd = {
-        "id": "DBD-COD-HYD-01",
         "customer": "Zainab Begum",
         "email": "zainab@example.com",
         "city": "Hyderabad",
         "state": "Telangana",
         "address": "Banjara Hills, Hyderabad, Telangana",
         "landmark": "Near GVK Mall",
-        "total": 100.0,          # Client attempted price tampering
         "delivery_fee": 0.0,     # Client attempted free delivery tampering
-        "paymentMethod": "Cash on Delivery",
-        "paymentStatus": "Pending",
         "items": [{"id": 1, "name": "Necklace", "price": 4990.0, "qty": 1}]
     }
 
-    res = client.post("/api/orders", json=payload_hyd)
-    assert res.status_code == 201
-    order_data = res.json()
+    order_data = _place_verified_rzp_order(payload_hyd)
 
     # Authoritative calculation: Subtotal 4990.0 + Hyderabad delivery 50.0 = 5040.0
     assert order_data["delivery_fee"] == 50.0
@@ -239,21 +265,16 @@ def test_cod_order_creation_enforces_location_delivery_fee_ignoring_tampering():
 
 def test_cod_order_creation_telangana_other_city_70():
     payload_wgl = {
-        "id": "DBD-COD-WGL-01",
         "customer": "Kiran Kumar",
         "email": "kiran@example.com",
         "city": "Warangal",
         "state": "Telangana",
         "address": "Kakatiya Colony, Warangal, Telangana",
         "landmark": "Opposite Bus Stand",
-        "total": 4990.0,
-        "paymentMethod": "Cash on Delivery",
         "items": [{"id": 1, "price": 4990.0, "qty": 1}]
     }
 
-    res = client.post("/api/orders", json=payload_wgl)
-    assert res.status_code == 201
-    order_data = res.json()
+    order_data = _place_verified_rzp_order(payload_wgl)
 
     # Subtotal 4990.0 + Telangana delivery 70.0 = 5060.0
     assert order_data["delivery_fee"] == 70.0
@@ -263,21 +284,16 @@ def test_cod_order_creation_telangana_other_city_70():
 
 def test_cod_order_creation_other_indian_state_90():
     payload_mum = {
-        "id": "DBD-COD-MUM-01",
         "customer": "Sanjay Rao",
         "email": "sanjay@example.com",
         "city": "Mumbai",
         "state": "Maharashtra",
         "address": "Andheri West, Mumbai, Maharashtra",
         "landmark": "Near Metro Station",
-        "total": 4990.0,
-        "paymentMethod": "Cash on Delivery",
         "items": [{"id": 1, "price": 4990.0, "qty": 1}]
     }
 
-    res = client.post("/api/orders", json=payload_mum)
-    assert res.status_code == 201
-    order_data = res.json()
+    order_data = _place_verified_rzp_order(payload_mum)
 
     # Subtotal 4990.0 + Maharashtra delivery 90.0 = 5080.0
     assert order_data["delivery_fee"] == 90.0
@@ -286,7 +302,7 @@ def test_cod_order_creation_other_indian_state_90():
 
 
 def test_razorpay_and_cod_have_matching_delivery_charges():
-    """Verify that both payment rails (Razorpay Online and COD) compute the identical delivery fee and total."""
+    """Verify Razorpay Online computes exact delivery fee and COD endpoint rejects COD attempts."""
     rzp_payload = {
         "items": [{"id": 1, "qty": 1}],
         "customer": "Sameer Khan",
@@ -305,8 +321,11 @@ def test_razorpay_and_cod_have_matching_delivery_charges():
         res_rzp = client.post("/api/orders/razorpay/create-order", json=rzp_payload)
         assert res_rzp.status_code == 200
         rzp_data = res_rzp.json()
+        assert rzp_data["delivery_fee"] == 50.0
+        assert rzp_data["total"] == 5040.0
+        assert rzp_data["amount"] == 504000
 
-        # COD with identical items and location
+        # COD order attempt with identical items and location is rejected cleanly
         cod_payload = {
             "id": "DBD-COD-MATCH",
             "customer": "Sameer Khan",
@@ -314,14 +333,9 @@ def test_razorpay_and_cod_have_matching_delivery_charges():
             "city": "Hyderabad",
             "state": "Telangana",
             "address": "Mehdipatnam, Hyderabad, Telangana",
-            "total": 100.0, # Client attempt to send tampered total
+            "total": 100.0,
+            "paymentMethod": "Cash on Delivery",
             "items": [{"id": 1, "qty": 1}]
         }
         res_cod = client.post("/api/orders", json=cod_payload)
-        assert res_cod.status_code == 201
-        cod_data = res_cod.json()
-
-        # Both rails must produce identical trusted delivery fee and grand total
-        assert rzp_data["delivery_fee"] == cod_data["delivery_fee"] == 50.0
-        assert rzp_data["total"] == cod_data["total"] == 5040.0
-        assert rzp_data["amount"] == int(cod_data["total"] * 100)  # Paise conversion match
+        assert res_cod.status_code == 400
