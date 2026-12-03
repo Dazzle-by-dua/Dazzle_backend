@@ -266,3 +266,39 @@ def fetch_payment_details(razorpay_payment_id: str) -> Optional[Dict[str, Any]]:
     except Exception as e:
         logger.warning(f"Could not fetch Razorpay payment {razorpay_payment_id}: {_sanitize_razorpay_error(e)}")
         return None
+
+
+def fetch_order_payments(razorpay_order_id: str) -> list[Dict[str, Any]]:
+    """Fetch all payment attempts for a Razorpay order from Razorpay API."""
+    if not is_razorpay_configured() or not razorpay_order_id:
+        return []
+
+    try:
+        client = get_razorpay_client()
+        if not client:
+            return []
+        res = client.order.payments(razorpay_order_id)
+        items = res.get("items", []) if isinstance(res, dict) else []
+        normalized = []
+        for payment in items:
+            if not isinstance(payment, dict):
+                continue
+            normalized.append({
+                "id": payment.get("id"),
+                "order_id": payment.get("order_id"),
+                "entity": payment.get("entity"),
+                "amount": payment.get("amount", 0) / 100.0,
+                "currency": payment.get("currency", "INR"),
+                "status": payment.get("status"),
+                "method": payment.get("method"),
+                "bank": payment.get("bank"),
+                "wallet": payment.get("wallet"),
+                "vpa": payment.get("vpa"),
+                "email": payment.get("email"),
+                "contact": payment.get("contact"),
+                "created_at": payment.get("created_at")
+            })
+        return normalized
+    except Exception as e:
+        logger.warning(f"Could not fetch payments for Razorpay order {razorpay_order_id}: {_sanitize_razorpay_error(e)}")
+        return []

@@ -419,18 +419,26 @@ class RazorpayOrderCreateRequest(BaseModel):
     coupon_code: Optional[str] = None
 
 class RazorpayPaymentVerifyRequest(BaseModel):
-    order_id: str
+    order_id: Optional[str] = None
     razorpay_order_id: str
     razorpay_payment_id: str
     razorpay_signature: str
 
 class RazorpayPaymentFailedRequest(BaseModel):
-    order_id: str
+    order_id: Optional[str] = None
     razorpay_order_id: Optional[str] = None
     razorpay_payment_id: Optional[str] = None
     error_code: Optional[str] = None
     error_description: Optional[str] = None
     error_reason: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_order_identifier(self):
+        has_order_id = bool(self.order_id and str(self.order_id).strip())
+        has_rzp_order_id = bool(self.razorpay_order_id and str(self.razorpay_order_id).strip())
+        if not has_order_id and not has_rzp_order_id:
+            raise ValueError("Either order_id or razorpay_order_id is required.")
+        return self
 
 # ========================================================
 # 6. Customer Schemas

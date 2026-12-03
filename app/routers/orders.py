@@ -32,10 +32,12 @@ from app.razorpay_service import (
     create_razorpay_order,
     verify_razorpay_signature,
     fetch_payment_details,
+    fetch_order_payments,
     get_razorpay_status,
     is_razorpay_configured
 )
 _orig_fetch_payment_details = fetch_payment_details
+_orig_fetch_order_payments = fetch_order_payments
 _orig_is_razorpay_configured = is_razorpay_configured
 _orig_verify_razorpay_signature = verify_razorpay_signature
 _orig_create_razorpay_order = create_razorpay_order
@@ -507,20 +509,91 @@ async def create_razorpay_order_endpoint(
     }
 
 
+async def _finalize_verified_razorpay_payment(
+    db,
+    order: dict,
+    rzp_order_id: str,
+    rzp_payment_id: str,
+    rzp_signature: Optional[str],
+    pay_details: Optional[dict],
+) -> dict:
+    """
+    Atomically transition a verified Razorpay order to Processing/Paid,
+    deduct inventory once, record coupon usage once, and dispatch admin notification once.
+    """
+    payment_method_label = "Razorpay Online"
+    if pay_details and pay_details.get("method"):
+        payment_method_label = f"Razorpay ({str(pay_details['method']).upper()})"
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    set_fields = {
+        "status": "Processing",
+        "paymentStatus": "Paid",
+        "paymentMethod": payment_method_label,
+        "razorpay_order_id": rzp_order_id,
+        "razorpay_payment_id": rzp_payment_id,
+        "paymentDetails": pay_details,
+        "paid_at": now_iso,
+        "updated_at": now_iso,
+    }
+    if rzp_signature:
+        set_fields["razorpay_signature"] = rzp_signature
+
+    # Backfill missing customer linkage fields so pre-fix orders become visible too (only for non-guest orders)
+    if not order.get("customer_email") and order.get("email") and not order.get("is_guest"):
+        set_fields["customer_email"] = order["email"].strip().lower()
+
+    upd_res = await db.orders.update_one(
+        {"id": order["id"], "paymentStatus": {"$ne": "Paid"}},
+        {
+            "$set": set_fields,
+            "$unset": {"paymentError": ""},
+        },
+    )
+
+    updated_order = await db.orders.find_one({"id": order["id"]}) or order
+
+    if upd_res.modified_count > 0:
+        try:
+            await reduce_order_inventory(updated_order, db)
+        except Exception as stock_err:
+            logger.warning(f"Failed to deduct inventory for verified Order #{order['id']}: {stock_err}")
+
+        try:
+            await record_coupon_usage(updated_order, db)
+        except Exception as cp_err:
+            logger.warning(f"Failed to record coupon usage for verified Order #{order['id']}: {cp_err}")
+
+    if not updated_order.get("notifications", {}).get("admin_new_order_sent"):
+        try:
+            from app.resend_service import send_new_order_admin_notification
+            await send_new_order_admin_notification(updated_order, db)
+        except Exception as notify_err:
+            logger.warning(f"Resend notification error for order {order['id']}: {notify_err}")
+
+    return updated_order
+
+
 @router.post("/razorpay/verify")
 @router.post("/razorpay/verify-payment")
 async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest):
     """
     Verify HMAC-SHA256 signature from Razorpay.
-    Updates the MongoDB order to 'Processing' & 'Paid' only upon cryptographic verification.
+    Resolves internal order via order_id (if provided) or verified razorpay_order_id.
+    Updates the MongoDB order to 'Processing' & 'Paid' only upon cryptographic and gateway verification.
     Prevents duplicate payment confirmation.
     """
+    clean_rzp_order_id = (payload.razorpay_order_id or "").strip()
+    clean_rzp_payment_id = (payload.razorpay_payment_id or "").strip()
+    clean_rzp_signature = (payload.razorpay_signature or "").strip()
+    clean_order_id = payload.order_id.strip() if payload.order_id and str(payload.order_id).strip() else None
+
     # 1. Cryptographically verify signature
     verify_fn = verify_razorpay_signature if verify_razorpay_signature is not _orig_verify_razorpay_signature else razorpay_service.verify_razorpay_signature
     is_valid = verify_fn(
-        razorpay_order_id=payload.razorpay_order_id,
-        razorpay_payment_id=payload.razorpay_payment_id,
-        razorpay_signature=payload.razorpay_signature
+        razorpay_order_id=clean_rzp_order_id,
+        razorpay_payment_id=clean_rzp_payment_id,
+        razorpay_signature=clean_rzp_signature
     )
     if not is_valid:
         raise HTTPException(
@@ -528,11 +601,18 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
             detail="Invalid payment signature. Verification failed."
         )
 
-    # 2. Find order in MongoDB
+    # 2. Find order in MongoDB (supports redirect callbacks where internal order_id is omitted)
     db = get_database()
-    order = await db.orders.find_one({"id": payload.order_id})
-    if not order:
-        order = await db.orders.find_one({"razorpay_order_id": payload.razorpay_order_id})
+    order = None
+    if clean_order_id:
+        order = await db.orders.find_one({"id": clean_order_id})
+        if not order:
+            rzp_match = await db.orders.find_one({"razorpay_order_id": clean_rzp_order_id})
+            if rzp_match:
+                raise HTTPException(status_code=400, detail="Razorpay order ID mismatch with internal order.")
+    else:
+        order = await db.orders.find_one({"razorpay_order_id": clean_rzp_order_id})
+
     if not order:
         raise HTTPException(status_code=404, detail="Order not found.")
 
@@ -540,12 +620,12 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
         raise HTTPException(status_code=400, detail="Cannot verify payment for a cancelled order.")
 
     # Strictly require matching razorpay_order_id (prevents cross-order or COD replay)
-    if not order.get("razorpay_order_id") or order.get("razorpay_order_id") != payload.razorpay_order_id:
+    if not order.get("razorpay_order_id") or order.get("razorpay_order_id") != clean_rzp_order_id:
         raise HTTPException(status_code=400, detail="Razorpay order ID mismatch with internal order.")
 
     # Prevent replaying the same razorpay_payment_id across different orders
     dup_pay = await db.orders.find_one({
-        "razorpay_payment_id": payload.razorpay_payment_id,
+        "razorpay_payment_id": clean_rzp_payment_id,
         "id": {"$ne": order["id"]}
     })
     if dup_pay:
@@ -553,6 +633,9 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
 
     # 3. Prevent duplicate payment confirmation (Idempotent response)
     if order.get("paymentStatus") == "Paid":
+        existing_pay_id = order.get("razorpay_payment_id")
+        if existing_pay_id and existing_pay_id != clean_rzp_payment_id:
+            raise HTTPException(status_code=409, detail="Order has already been paid with another payment.")
         if not order.get("notifications", {}).get("admin_new_order_sent"):
             try:
                 from app.resend_service import send_new_order_admin_notification
@@ -565,26 +648,23 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
             "order": OrderOut(**clean_doc(order)).model_dump()
         }
 
-    # 4. Fetch verified payment details from Razorpay API (fail closed when gateway is configured)
+    # 4. Fetch verified payment details from Razorpay API (fail closed when gateway is configured;
+    #    proves payment exists on our merchant account and matches amount/currency/order)
     fetch_fn = fetch_payment_details if fetch_payment_details is not _orig_fetch_payment_details else razorpay_service.fetch_payment_details
     cfg_fn = is_razorpay_configured if is_razorpay_configured is not _orig_is_razorpay_configured else razorpay_service.is_razorpay_configured
-    pay_details = fetch_fn(payload.razorpay_payment_id)
+    pay_details = fetch_fn(clean_rzp_payment_id)
     if cfg_fn() and not pay_details:
         raise HTTPException(
             status_code=502,
             detail="Unable to verify payment status with gateway. Please retry shortly."
         )
 
-    payment_method_label = "Razorpay Online"
     if pay_details:
-        if pay_details.get("method"):
-            payment_method_label = f"Razorpay ({pay_details['method'].upper()})"
-
         pay_status_gw = (pay_details.get("status") or "").strip().lower()
         if pay_status_gw and pay_status_gw not in ("captured", "authorized"):
             raise HTTPException(status_code=400, detail=f"Payment is not captured (status: {pay_status_gw}).")
 
-        if pay_details.get("order_id") and pay_details["order_id"] != payload.razorpay_order_id:
+        if pay_details.get("order_id") and pay_details["order_id"] != clean_rzp_order_id:
             raise HTTPException(status_code=400, detail="Gateway payment order ID mismatch.")
 
         paid_amount = float(pay_details.get("amount") or 0.0)
@@ -596,49 +676,14 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
         if pay_details.get("currency") and pay_details["currency"].upper() != "INR":
             raise HTTPException(status_code=400, detail="Payment currency mismatch.")
 
-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-    # Build the $set payload — also backfill customer_id/customer_email if missing
-    # on this order (e.g., orders created before this fix was deployed).
-    set_fields = {
-        "status": "Processing",
-        "paymentStatus": "Paid",
-        "paymentMethod": payment_method_label,
-        "razorpay_order_id": payload.razorpay_order_id,
-        "razorpay_payment_id": payload.razorpay_payment_id,
-        "razorpay_signature": payload.razorpay_signature,
-        "paymentDetails": pay_details,
-        "paid_at": now_iso,
-        "updated_at": now_iso
-    }
-    # Backfill missing customer linkage fields so pre-fix orders become visible too (only for non-guest orders)
-    if not order.get("customer_email") and order.get("email") and not order.get("is_guest"):
-        set_fields["customer_email"] = order["email"].strip().lower()
-
-    await db.orders.update_one(
-        {"id": order["id"]},
-        {"$set": set_fields}
+    updated_order = await _finalize_verified_razorpay_payment(
+        db=db,
+        order=order,
+        rzp_order_id=clean_rzp_order_id,
+        rzp_payment_id=clean_rzp_payment_id,
+        rzp_signature=clean_rzp_signature,
+        pay_details=pay_details,
     )
-
-    updated_order = await db.orders.find_one({"id": order["id"]})
-
-    # Reduce product stock exactly once
-    try:
-        await reduce_order_inventory(updated_order, db)
-    except Exception as stock_err:
-        logger.warning(f"Failed to deduct inventory for verified Order #{order['id']}: {stock_err}")
-
-    # Record coupon usage exactly once
-    try:
-        await record_coupon_usage(updated_order, db)
-    except Exception as cp_err:
-        logger.warning(f"Failed to record coupon usage for verified Order #{order['id']}: {cp_err}")
-
-    try:
-        from app.resend_service import send_new_order_admin_notification
-        await send_new_order_admin_notification(updated_order, db)
-    except Exception as notify_err:
-        logger.warning(f"Resend notification error for order {order['id']}: {notify_err}")
 
     return {
         "success": True,
@@ -658,9 +703,11 @@ async def record_payment_failure_endpoint(
     Requires admin privileges, matching customer account, or matching Razorpay order ID.
     """
     db = get_database()
-    order = await db.orders.find_one({"id": payload.order_id})
-    if not order and payload.razorpay_order_id:
-        order = await db.orders.find_one({"razorpay_order_id": payload.razorpay_order_id})
+    order = None
+    if payload.order_id and str(payload.order_id).strip():
+        order = await db.orders.find_one({"id": payload.order_id.strip()})
+    if not order and payload.razorpay_order_id and str(payload.razorpay_order_id).strip():
+        order = await db.orders.find_one({"razorpay_order_id": payload.razorpay_order_id.strip()})
 
     if not order:
         raise HTTPException(status_code=404, detail="Order not found.")
@@ -676,7 +723,7 @@ async def record_payment_failure_endpoint(
         order_cust_email = (order.get("customer_email") or order.get("email") or "").strip().lower()
         if (cust_id and order_cust_id and cust_id == order_cust_id) or (cust_email and order_cust_email == cust_email):
             is_authorized = True
-    elif payload.razorpay_order_id and order.get("razorpay_order_id") == payload.razorpay_order_id:
+    elif payload.razorpay_order_id and order.get("razorpay_order_id") == payload.razorpay_order_id.strip():
         is_authorized = True
 
     if not is_authorized:
@@ -694,7 +741,7 @@ async def record_payment_failure_endpoint(
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     await db.orders.update_one(
-        {"id": order["id"]},
+        {"id": order["id"], "paymentStatus": {"$ne": "Paid"}},
         {
             "$set": {
                 "paymentStatus": "Failed",
@@ -712,7 +759,7 @@ async def record_payment_failure_endpoint(
     return {
         "success": True,
         "message": "Payment failure recorded.",
-        "order_id": payload.order_id
+        "order_id": order["id"]
     }
 
 @router.get("/{order_id}/payment-status")
@@ -724,6 +771,8 @@ async def get_order_payment_status(
 ):
     """
     Retrieve payment status of an order for customer confirmation or status polling.
+    If the order is still pending on a Razorpay order and Razorpay is configured,
+    authoritatively reconciles with Razorpay's server API to recover UPI app-switch reloads.
     Requires admin access, matching customer session, or knowledge of the unique Razorpay order ID.
     """
     db = get_database()
@@ -755,6 +804,53 @@ async def get_order_payment_status(
             detail="Authentication or Razorpay order confirmation credentials required to view payment status."
         )
 
+    # Server-side gateway reconciliation for pending Razorpay orders
+    if (
+        order.get("paymentStatus") != "Paid"
+        and order.get("status") != "Cancelled"
+        and order.get("razorpay_order_id")
+    ):
+        cfg_fn = is_razorpay_configured if is_razorpay_configured is not _orig_is_razorpay_configured else razorpay_service.is_razorpay_configured
+        order_payments_fn = fetch_order_payments if fetch_order_payments is not _orig_fetch_order_payments else razorpay_service.fetch_order_payments
+        if cfg_fn():
+            try:
+                gw_payments = order_payments_fn(order["razorpay_order_id"]) or []
+                expected_amount = float(order.get("total", 0.0))
+                matched_captured = None
+                for gp in gw_payments:
+                    gp_status = str(gp.get("status") or "").strip().lower()
+                    gp_order_id = gp.get("order_id")
+                    gp_amount = float(gp.get("amount") or 0.0)
+                    gp_currency = str(gp.get("currency") or "").strip().upper()
+                    gp_pay_id = gp.get("id")
+                    if (
+                        gp_status in ("captured", "authorized")
+                        and (not gp_order_id or gp_order_id == order["razorpay_order_id"])
+                        and gp_currency == "INR"
+                        and gp_amount > 0
+                        and abs(expected_amount - gp_amount) <= 0.01
+                        and gp_pay_id
+                    ):
+                        dup_pay = await db.orders.find_one({
+                            "razorpay_payment_id": gp_pay_id,
+                            "id": {"$ne": order["id"]}
+                        })
+                        if not dup_pay:
+                            matched_captured = gp
+                            break
+                if matched_captured:
+                    order = await _finalize_verified_razorpay_payment(
+                        db=db,
+                        order=order,
+                        rzp_order_id=order["razorpay_order_id"],
+                        rzp_payment_id=matched_captured["id"],
+                        rzp_signature=None,
+                        pay_details=matched_captured,
+                    )
+            except Exception as rec_err:
+                logger.warning(f"Gateway reconciliation notice for Order #{order['id']}: {rec_err}")
+
+    cleaned_order = OrderOut(**clean_doc(order)).model_dump()
     return {
         "id": order.get("id"),
         "order_id": order.get("id"),
@@ -765,7 +861,8 @@ async def get_order_payment_status(
         "paymentMethod": order.get("paymentMethod"),
         "total": order.get("total"),
         "currency": order.get("currency", "INR"),
-        "paid_at": order.get("paid_at")
+        "paid_at": order.get("paid_at"),
+        "order": cleaned_order,
     }
 
 
