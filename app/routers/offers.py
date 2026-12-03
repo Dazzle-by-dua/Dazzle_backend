@@ -383,6 +383,25 @@ async def _ensure_unique_combo_sku(db, sku: str, exclude_combo_id: Optional[str]
             detail=f"SKU '{sku}' is already in use by another product or combo."
         )
 
+async def _resolve_combo_item_ids(db, items: List[str]) -> list:
+    """Resolve matching db.products IDs for included combo item names."""
+    resolved_ids = []
+    seen = set()
+    for it_name in items:
+        clean_name = str(it_name or "").strip()
+        if not clean_name:
+            continue
+        prod = await db.products.find_one(
+            {"name": {"$regex": f"^\\s*{re.escape(clean_name)}\\s*$", "$options": "i"}}
+        )
+        if prod and prod.get("id") is not None:
+            pid = prod["id"]
+            if str(pid) not in seen:
+                seen.add(str(pid))
+                resolved_ids.append(pid)
+    return resolved_ids
+
+
 @router.get("/combos", response_model=List[ComboOut])
 async def get_combos():
     db = get_database()
@@ -440,6 +459,9 @@ async def add_combo(payload: ComboCreate, admin: dict = Depends(get_current_admi
         if await db.combos.find_one(dup_query) or await db.products.find_one(dup_query):
             clean_sku = f"DBD-{cid.upper()}-{secrets.token_hex(2).upper()}"
 
+    clean_items = [str(it).strip() for it in (payload.items or []) if str(it).strip()]
+    resolved_item_ids = list(payload.itemIds) if payload.itemIds else await _resolve_combo_item_ids(db, clean_items)
+
     doc = {
         "id": cid,
         "name": payload.name.strip(),
@@ -453,8 +475,8 @@ async def add_combo(payload: ComboCreate, admin: dict = Depends(get_current_admi
         "stock": int(payload.stock) if payload.stock is not None else None,
         "badges": list(payload.badges) if payload.badges is not None else ["combo", "offer"],
         "description": payload.description.strip() if isinstance(payload.description, str) and payload.description.strip() else None,
-        "items": [str(it).strip() for it in (payload.items or []) if str(it).strip()],
-        "itemIds": list(payload.itemIds or []),
+        "items": clean_items,
+        "itemIds": resolved_item_ids,
         "images": images,
         "rating": float(payload.rating or 0.0),
         "reviews": int(payload.reviews or 0),
@@ -482,10 +504,12 @@ async def update_combo(combo_id: str, payload: ComboUpdate, admin: dict = Depend
         update_data["images"] = [str(im).strip() for im in update_data["images"] if im and str(im).strip()]
         if "img" not in update_data and update_data["images"]:
             cur_img = str(existing.get("img") or "").strip()
-            if not cur_img or not cur_img.startswith("http"):
+            if not cur_img or cur_img not in update_data["images"]:
                 update_data["img"] = update_data["images"][0]
     if "items" in update_data and isinstance(update_data["items"], list):
         update_data["items"] = [str(it).strip() for it in update_data["items"] if str(it).strip()]
+        if "itemIds" not in payload_dict:
+            update_data["itemIds"] = await _resolve_combo_item_ids(db, update_data["items"])
     if "stock" in update_data and update_data["stock"] is not None:
         if "inStock" not in update_data:
             update_data["inStock"] = int(update_data["stock"]) > 0
@@ -518,6 +542,102 @@ async def toggle_combo_stock(combo_id: str, payload: ComboStockUpdate, admin: di
     )
     updated = await db.combos.find_one({"id": combo_id})
     return clean_doc(updated)
+
+@router.delete("/combos/{combo_id}/items", response_model=ComboOut)
+async def remove_combo_item(
+    combo_id: str,
+    item_index: Optional[int] = Query(None, ge=0),
+    item_name: Optional[str] = Query(None),
+    product_id: Optional[str] = Query(None),
+    admin: dict = Depends(get_current_admin),
+):
+    """Remove an included product/item from an existing combo and sync itemIds, images, and oldPrice."""
+    db = get_database()
+    existing = await db.combos.find_one({"id": combo_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Combo not found.")
+
+    items = [str(it).strip() for it in (existing.get("items") or []) if str(it).strip()]
+    removed_name = None
+    matched_prod = None
+
+    if product_id is not None and str(product_id).strip():
+        pid_str = str(product_id).strip()
+        if pid_str.isdigit():
+            matched_prod = await db.products.find_one({"id": int(pid_str)})
+        if not matched_prod:
+            matched_prod = await db.products.find_one({"id": pid_str})
+        if matched_prod:
+            target_name = str(matched_prod.get("name") or "").strip().lower()
+            for idx, cur in enumerate(items):
+                if cur.lower() == target_name:
+                    removed_name = items.pop(idx)
+                    break
+
+    if removed_name is None and item_index is not None:
+        if item_index >= len(items):
+            raise HTTPException(status_code=400, detail=f"Item index {item_index} is out of range for this combo.")
+        removed_name = items.pop(item_index)
+    elif removed_name is None and item_name is not None and item_name.strip():
+        target = item_name.strip().lower()
+        for idx, cur in enumerate(items):
+            if cur.lower() == target:
+                removed_name = items.pop(idx)
+                break
+        if removed_name is None:
+            raise HTTPException(status_code=404, detail=f"Item '{item_name.strip()}' not found in combo.")
+    elif removed_name is None:
+        raise HTTPException(status_code=400, detail="Provide item_index, item_name, or product_id to remove.")
+
+    if not matched_prod and removed_name:
+        matched_prod = await db.products.find_one(
+            {"name": {"$regex": f"^\\s*{re.escape(removed_name)}\\s*$", "$options": "i"}}
+        )
+
+    new_item_ids = await _resolve_combo_item_ids(db, items)
+    images = [str(im).strip() for im in (existing.get("images") or []) if im and str(im).strip()]
+    new_old_price = float(existing.get("oldPrice") or 0.0)
+
+    if matched_prod:
+        prod_price = float(matched_prod.get("price") or 0.0)
+        if new_old_price > 0 and prod_price > 0:
+            new_old_price = max(0.0, new_old_price - prod_price)
+
+        candidate_imgs = []
+        if matched_prod.get("img"):
+            candidate_imgs.append(str(matched_prod["img"]).strip())
+        for im in (matched_prod.get("images") or []):
+            if im and str(im).strip():
+                candidate_imgs.append(str(im).strip())
+        for c_img in candidate_imgs:
+            if c_img in images:
+                images.remove(c_img)
+                break
+
+    cur_img = str(existing.get("img") or "").strip()
+    if images:
+        new_img = cur_img if cur_img in images else images[0]
+    else:
+        new_img = "product_flower_necklace.jpg"
+        images = [new_img]
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    await db.combos.update_one(
+        {"id": combo_id},
+        {
+            "$set": {
+                "items": items,
+                "itemIds": new_item_ids,
+                "images": images,
+                "img": new_img,
+                "oldPrice": new_old_price,
+                "updated_at": now_iso,
+            }
+        },
+    )
+    updated = await db.combos.find_one({"id": combo_id})
+    return clean_doc(updated)
+
 
 @router.delete("/combos/{combo_id}")
 async def delete_combo(combo_id: str, admin: dict = Depends(get_current_admin)):

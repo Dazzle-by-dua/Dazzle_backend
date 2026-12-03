@@ -515,3 +515,75 @@ def test_combo_manual_sku_persistence_and_duplicate_validation():
     }, headers=headers)
     assert dup_update.status_code == 400
     assert "already in use" in dup_update.json()["detail"].lower()
+
+
+def test_combo_remove_product_syncs_itemids_images_and_checkout():
+    headers = get_auth_headers()
+    p1 = client.get("/api/products/1").json()
+    p2 = client.get("/api/products/2").json()
+
+    created = client.post("/api/offers/combos", json={
+        "name": "Removable Combo Set",
+        "price": 3000,
+        "oldPrice": float(p1["price"]) + float(p2["price"]),
+        "items": [p1["name"], p2["name"]],
+        "images": [p1["img"], p2["img"]],
+        "img": p1["img"],
+    }, headers=headers)
+    assert created.status_code == 201, created.text
+    cb = created.json()
+    assert cb["items"] == [p1["name"], p2["name"]]
+    assert set(cb["itemIds"]) == {p1["id"], p2["id"]}
+
+    # Mark p1 out of stock; while p1 is in combo, checkout is blocked
+    assert client.patch(f"/api/products/{p1['id']}/stock", json={"inStock": False}, headers=headers).status_code == 200
+    blocked_order = client.post("/api/orders", json={
+        "customer": "Combo Removal Tester",
+        "email": "combo-rem@example.com",
+        "phone": "+91 9876543210",
+        "address": "10 Pearl Lane",
+        "city": "Hyderabad",
+        "state": "Telangana",
+        "postal_code": "500034",
+        "paymentMethod": "Cash on Delivery",
+        "total": 3000.0,
+        "items": [{"id": cb["id"], "qty": 1}],
+    })
+    assert blocked_order.status_code == 400
+    assert "out of stock" in blocked_order.json()["detail"].lower()
+
+    # 1. Remove p1 via DELETE /api/offers/combos/{id}/items -> itemIds, images, img & oldPrice sync cleanly
+    rem_res = client.delete(f"/api/offers/combos/{cb['id']}/items?item_index=0", headers=headers)
+    assert rem_res.status_code == 200, rem_res.text
+    updated = rem_res.json()
+    assert updated["items"] == [p2["name"]]
+    assert updated["itemIds"] == [p2["id"]]
+    assert updated["images"] == [p2["img"]]
+    assert updated["img"] == p2["img"]
+    assert updated["oldPrice"] == float(p2["price"])
+
+    # Now checkout succeeds because out-of-stock p1 is no longer in the combo
+    ok_order = client.post("/api/orders", json={
+        "customer": "Combo Removal Tester",
+        "email": "combo-rem@example.com",
+        "phone": "+91 9876543210",
+        "address": "10 Pearl Lane",
+        "city": "Hyderabad",
+        "state": "Telangana",
+        "postal_code": "500034",
+        "paymentMethod": "Cash on Delivery",
+        "total": 3000.0,
+        "items": [{"id": cb["id"], "qty": 1}],
+    })
+    assert ok_order.status_code == 201, ok_order.text
+
+    # 2. Removing an item via PUT /api/offers/combos/{id} without itemIds also re-syncs itemIds & img cleanly
+    put_res = client.put(f"/api/offers/combos/{cb['id']}", json={
+        "items": ["Gift Box"],
+        "images": ["featured_collection.jpg"],
+    }, headers=headers)
+    assert put_res.status_code == 200
+    put_body = put_res.json()
+    assert put_body["items"] == ["Gift Box"]
+    assert put_body["itemIds"] == []
+    assert put_body["img"] == "featured_collection.jpg"
