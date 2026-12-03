@@ -63,7 +63,13 @@ def validate_email_format(email: str) -> bool:
     return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email))
 
 
-def set_customer_cookie(response: Response, token: str, days: int = 7, csrf_token: Optional[str] = None) -> str:
+def set_customer_cookie(
+    response: Response,
+    token: str,
+    days: int = 7,
+    csrf_token: Optional[str] = None,
+    request: Optional[Request] = None,
+) -> str:
     """Set secure, HttpOnly session cookie and paired CSRF cookie for customer authentication."""
     samesite_policy = "none" if IS_PRODUCTION else "lax"
     max_age = days * 86400
@@ -78,7 +84,7 @@ def set_customer_cookie(response: Response, token: str, days: int = 7, csrf_toke
     )
     csrf_val = csrf_token or secrets.token_urlsafe(32)
     response.set_cookie(
-        key="csrf_token",
+        key="customer_csrf_token",
         value=csrf_val,
         httponly=True,
         secure=IS_PRODUCTION,
@@ -86,24 +92,36 @@ def set_customer_cookie(response: Response, token: str, days: int = 7, csrf_toke
         max_age=max_age,
         path="/"
     )
+    if not (request and request.cookies.get("admin_token")):
+        response.set_cookie(
+            key="csrf_token",
+            value=csrf_val,
+            httponly=True,
+            secure=IS_PRODUCTION,
+            samesite=samesite_policy,
+            max_age=max_age,
+            path="/"
+        )
     return csrf_val
 
 
-def clear_customer_cookie(response: Response):
-    """Cleanly delete customer session and CSRF cookies."""
+def clear_customer_cookie(response: Response, request: Optional[Request] = None):
+    """Cleanly delete customer session and CSRF cookies without disrupting active admin sessions."""
     samesite_policy = "none" if IS_PRODUCTION else "lax"
-    response.delete_cookie(
-        key="customer_token",
-        path="/",
-        secure=IS_PRODUCTION,
-        samesite=samesite_policy
-    )
-    response.delete_cookie(
-        key="csrf_token",
-        path="/",
-        secure=IS_PRODUCTION,
-        samesite=samesite_policy
-    )
+    for cookie_key in ("customer_token", "customer_csrf_token"):
+        response.delete_cookie(
+            key=cookie_key,
+            path="/",
+            secure=IS_PRODUCTION,
+            samesite=samesite_policy
+        )
+    if not (request and request.cookies.get("admin_token")):
+        response.delete_cookie(
+            key="csrf_token",
+            path="/",
+            secure=IS_PRODUCTION,
+            samesite=samesite_policy
+        )
 
 
 # =========================================================================
@@ -382,6 +400,7 @@ async def signup_verify_otp(payload: CustomerSignupVerifyOTPRequest, request: Re
 async def signup_complete(
     payload: CustomerSignupCompleteRequest,
     response: Response,
+    request: Request,
     x_auth_mode: Optional[str] = Header(None, alias="X-Auth-Mode"),
 ):
     """
@@ -455,7 +474,7 @@ async def signup_complete(
 
     # Create session token
     token = create_customer_access_token(customer_doc)
-    csrf_val = set_customer_cookie(response, token, days=CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS)
+    csrf_val = set_customer_cookie(response, token, days=CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS, request=request)
     cookie_only = (x_auth_mode or "").strip().lower() == "cookie"
 
     return {
@@ -591,7 +610,7 @@ async def customer_login(
     expires_delta = datetime.timedelta(days=days)
     token = create_customer_access_token(customer, expires_delta=expires_delta)
 
-    csrf_val = set_customer_cookie(response, token, days=days)
+    csrf_val = set_customer_cookie(response, token, days=days, request=request)
     cookie_only = (x_auth_mode or "").strip().lower() == "cookie"
 
     return {
@@ -610,6 +629,7 @@ async def customer_login(
 @router.post("/auth/session/migrate")
 async def migrate_legacy_customer_session(
     response: Response,
+    request: Request,
     current_customer: dict = Depends(get_current_customer)
 ):
     """Controlled migration from legacy browser-stored Bearer token to HttpOnly cookie + CSRF token."""
@@ -619,7 +639,7 @@ async def migrate_legacy_customer_session(
         raise HTTPException(status_code=401, detail="Customer account not found.")
 
     token = create_customer_access_token(customer)
-    csrf_val = set_customer_cookie(response, token, days=CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS)
+    csrf_val = set_customer_cookie(response, token, days=CUSTOMER_ACCESS_TOKEN_EXPIRE_DAYS, request=request)
     return {
         "success": True,
         "user": {
@@ -645,7 +665,11 @@ async def get_current_customer_profile(current_customer: dict = Depends(get_curr
 
 
 @router.post("/auth/logout")
-async def customer_logout(response: Response, current_customer: Optional[dict] = Depends(get_current_customer_optional)):
+async def customer_logout(
+    response: Response,
+    request: Request,
+    current_customer: Optional[dict] = Depends(get_current_customer_optional),
+):
     """Sign out customer and cleanly invalidate session cookie."""
     if current_customer:
         db = get_database()
@@ -655,7 +679,7 @@ async def customer_logout(response: Response, current_customer: Optional[dict] =
             {"$set": {"token_version": new_tv}}
         )
 
-    clear_customer_cookie(response)
+    clear_customer_cookie(response, request=request)
     return {"success": True, "message": "Logged out successfully."}
 
 
@@ -773,7 +797,7 @@ async def verify_reset_token(token: str, email: str):
 
 
 @router.post("/auth/reset-password")
-async def complete_password_reset(payload: CustomerResetPasswordRequest, response: Response):
+async def complete_password_reset(payload: CustomerResetPasswordRequest, response: Response, request: Request):
     """
     Stage 3: Atomically consume reset token, update password hash with Argon2id,
     and revoke all previous customer sessions.
@@ -839,7 +863,7 @@ async def complete_password_reset(payload: CustomerResetPasswordRequest, respons
             }
         }
     )
-    clear_customer_cookie(response)
+    clear_customer_cookie(response, request=request)
 
     # Dispatch security confirmation email
     customer = await db.customers.find_one({"email": email})

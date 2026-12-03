@@ -4,7 +4,7 @@ import secrets
 import datetime
 from typing import Optional
 from fastapi import APIRouter, HTTPException, status, Depends, Response, Request, Header
-from app.config import IS_PRODUCTION
+from app.config import IS_PRODUCTION, JWT_AUDIENCE_ADMIN
 from app.database import get_database
 from app.rate_limiter import RateLimiter, _get_client_ip
 from app.security import (
@@ -42,10 +42,16 @@ admin_login_limiter = RateLimiter(max_requests=5, window_seconds=900, key_prefix
 admin_2fa_limiter = RateLimiter(max_requests=5, window_seconds=900, key_prefix="admin_2fa")
 
 
-def set_admin_cookie(response: Response, token: str, days: int = 1, csrf_token: Optional[str] = None) -> str:
-    """Set secure, HttpOnly session cookie and paired CSRF cookie for admin authentication."""
+def set_admin_cookie(
+    response: Response,
+    token: str,
+    days: int = 1,
+    csrf_token: Optional[str] = None,
+    max_age_seconds: Optional[int] = None,
+) -> str:
+    """Set secure, HttpOnly session cookie and paired CSRF cookies for admin authentication."""
     samesite_policy = "none" if IS_PRODUCTION else "lax"
-    max_age = days * 86400
+    max_age = max_age_seconds if max_age_seconds is not None else (days * 86400)
     response.set_cookie(
         key="admin_token",
         value=token,
@@ -56,33 +62,36 @@ def set_admin_cookie(response: Response, token: str, days: int = 1, csrf_token: 
         path="/"
     )
     csrf_val = csrf_token or secrets.token_urlsafe(32)
-    response.set_cookie(
-        key="csrf_token",
-        value=csrf_val,
-        httponly=True,
-        secure=IS_PRODUCTION,
-        samesite=samesite_policy,
-        max_age=max_age,
-        path="/"
-    )
+    for cookie_key in ("admin_csrf_token", "csrf_token"):
+        response.set_cookie(
+            key=cookie_key,
+            value=csrf_val,
+            httponly=True,
+            secure=IS_PRODUCTION,
+            samesite=samesite_policy,
+            max_age=max_age,
+            path="/"
+        )
     return csrf_val
 
 
-def clear_admin_cookie(response: Response):
-    """Cleanly delete admin session and CSRF cookies."""
+def clear_admin_cookie(response: Response, request: Optional[Request] = None):
+    """Cleanly delete admin session and admin CSRF cookies without disrupting customer sessions."""
     samesite_policy = "none" if IS_PRODUCTION else "lax"
-    response.delete_cookie(
-        key="admin_token",
-        path="/",
-        secure=IS_PRODUCTION,
-        samesite=samesite_policy
-    )
-    response.delete_cookie(
-        key="csrf_token",
-        path="/",
-        secure=IS_PRODUCTION,
-        samesite=samesite_policy
-    )
+    for cookie_key in ("admin_token", "admin_csrf_token"):
+        response.delete_cookie(
+            key=cookie_key,
+            path="/",
+            secure=IS_PRODUCTION,
+            samesite=samesite_policy
+        )
+    if not (request and request.cookies.get("customer_token")):
+        response.delete_cookie(
+            key="csrf_token",
+            path="/",
+            secure=IS_PRODUCTION,
+            samesite=samesite_policy
+        )
 
 
 async def _check_admin_account_lockout(db, identifier: str):
@@ -571,7 +580,7 @@ async def change_admin_password(
         {"username": admin["username"]},
         {"$set": {"password_hash": new_hash, "token_version": new_ver, "updated_at": now_iso}}
     )
-    clear_admin_cookie(response)
+    clear_admin_cookie(response, request=request)
     security_logger.info(f"Admin '{admin['username']}' changed password and revoked all sessions (IP {_get_client_ip(request)}).")
 
     return {"success": True, "message": "Password changed successfully. Please sign in again."}
@@ -616,20 +625,109 @@ async def migrate_legacy_admin_session(
 
 
 @router.get("/csrf")
-async def get_csrf_token(response: Response, request: Request):
-    """Ensure a CSRF cookie is present and return its token value for cross-origin X-CSRF-Token headers."""
-    existing_csrf = request.cookies.get("csrf_token")
-    csrf_val = existing_csrf or secrets.token_urlsafe(32)
+async def get_csrf_token(response: Response, request: Request, scope: Optional[str] = None):
+    """Ensure a scoped CSRF cookie is present and synced with the active session."""
     samesite_policy = "none" if IS_PRODUCTION else "lax"
-    response.set_cookie(
-        key="csrf_token",
-        value=csrf_val,
-        httponly=True,
-        secure=IS_PRODUCTION,
-        samesite=samesite_policy,
-        max_age=7 * 86400,
-        path="/"
+    norm_scope = (scope or "").strip().lower()
+    has_admin = bool(request.cookies.get("admin_token"))
+    has_customer = bool(request.cookies.get("customer_token"))
+
+    is_customer_scope = norm_scope == "customer" or (not norm_scope and has_customer and not has_admin)
+    if is_customer_scope:
+        existing_cust = request.cookies.get("customer_csrf_token") or (
+            None if has_admin else request.cookies.get("csrf_token")
+        )
+        csrf_val = existing_cust or secrets.token_urlsafe(32)
+        response.set_cookie(
+            key="customer_csrf_token",
+            value=csrf_val,
+            httponly=True,
+            secure=IS_PRODUCTION,
+            samesite=samesite_policy,
+            max_age=7 * 86400,
+            path="/"
+        )
+        if not has_admin:
+            response.set_cookie(
+                key="csrf_token",
+                value=csrf_val,
+                httponly=True,
+                secure=IS_PRODUCTION,
+                samesite=samesite_policy,
+                max_age=7 * 86400,
+                path="/"
+            )
+        return {"csrf_token": csrf_val}
+
+    # Admin or default scope
+    admin_tok = request.cookies.get("admin_token")
+    existing_admin_csrf = request.cookies.get("admin_csrf_token") or (
+        None if (has_customer and not request.cookies.get("admin_csrf_token") and request.cookies.get("customer_csrf_token") == request.cookies.get("csrf_token"))
+        else request.cookies.get("csrf_token")
     )
+
+    if admin_tok:
+        payload = decode_access_token(admin_tok, expected_audience=JWT_AUDIENCE_ADMIN)
+        if payload:
+            bound_hash = str(payload.get("csrf") or "")
+            if existing_admin_csrf and (
+                not bound_hash or secrets.compare_digest(hash_secret_hmac(existing_admin_csrf), bound_hash)
+            ):
+                for cookie_key in ("admin_csrf_token", "csrf_token"):
+                    response.set_cookie(
+                        key=cookie_key,
+                        value=existing_admin_csrf,
+                        httponly=True,
+                        secure=IS_PRODUCTION,
+                        samesite=samesite_policy,
+                        max_age=7 * 86400,
+                        path="/"
+                    )
+                return {"csrf_token": existing_admin_csrf}
+
+            # Admin session is valid, but CSRF cookie was missing or desynchronized (e.g. legacy overwrite);
+            # repair cleanly by re-binding a fresh CSRF token with the remaining JWT lifetime.
+            db = get_database()
+            admin_doc = await db.admins.find_one({"username": payload.get("sub")})
+            if (
+                admin_doc
+                and admin_doc.get("is_active", True)
+                and int(admin_doc.get("token_version", 1)) == int(payload.get("token_version", 1))
+            ):
+                csrf_val = secrets.token_urlsafe(32)
+                now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+                remaining_secs = max(60, int(payload.get("exp", now_ts + 86400)) - now_ts)
+                refreshed_token = create_access_token(
+                    data={
+                        "sub": admin_doc["username"],
+                        "email": admin_doc.get("email", payload.get("email", "")),
+                        "role": admin_doc.get("role", payload.get("role", "")),
+                        "token_version": int(admin_doc.get("token_version", 1)),
+                        "csrf": hash_secret_hmac(csrf_val),
+                    },
+                    expires_delta=datetime.timedelta(seconds=remaining_secs),
+                )
+                set_admin_cookie(
+                    response,
+                    refreshed_token,
+                    days=1,
+                    csrf_token=csrf_val,
+                    max_age_seconds=remaining_secs,
+                )
+                return {"csrf_token": csrf_val}
+
+    csrf_val = existing_admin_csrf or request.cookies.get("csrf_token") or secrets.token_urlsafe(32)
+    cookie_keys = ("admin_csrf_token", "csrf_token") if norm_scope == "admin" else ("csrf_token",)
+    for cookie_key in cookie_keys:
+        response.set_cookie(
+            key=cookie_key,
+            value=csrf_val,
+            httponly=True,
+            secure=IS_PRODUCTION,
+            samesite=samesite_policy,
+            max_age=7 * 86400,
+            path="/"
+        )
     return {"csrf_token": csrf_val}
 
 
@@ -658,5 +756,5 @@ async def logout(
         )
         security_logger.info(f"Admin '{current_admin['username']}' logged out from IP {_get_client_ip(request)}.")
 
-    clear_admin_cookie(response)
+    clear_admin_cookie(response, request=request)
     return {"success": True, "message": "Logged out successfully."}

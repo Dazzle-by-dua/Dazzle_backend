@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import secrets
+from typing import Optional
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 from fastapi import FastAPI, Request, Depends
@@ -157,6 +158,20 @@ def _extract_token_csrf_hash(request: Request) -> str:
     return ""
 
 
+def _get_active_csrf_cookie(request: Request) -> Optional[str]:
+    """Return the CSRF cookie paired with the active session context (isolating admin vs customer)."""
+    active_cookies = _active_cookies_for_path(request)
+    if "admin_token" in active_cookies and request.cookies.get("admin_token"):
+        return request.cookies.get("admin_csrf_token") or request.cookies.get("csrf_token")
+    if "customer_token" in active_cookies and request.cookies.get("customer_token"):
+        return request.cookies.get("customer_csrf_token") or request.cookies.get("csrf_token")
+    return (
+        request.cookies.get("csrf_token")
+        or request.cookies.get("admin_csrf_token")
+        or request.cookies.get("customer_csrf_token")
+    )
+
+
 # Security Headers Middleware (outermost custom middleware so all responses including 403/500 receive headers)
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
@@ -222,7 +237,7 @@ async def verify_csrf_and_origin(request: Request, call_next):
                     )
 
             # Enforce X-CSRF-Token when session was issued with a CSRF cookie or bound JWT csrf hash
-            csrf_cookie = request.cookies.get("csrf_token")
+            csrf_cookie = _get_active_csrf_cookie(request)
             token_csrf_hash = _extract_token_csrf_hash(request)
             if csrf_cookie or token_csrf_hash:
                 header_csrf = request.headers.get("x-csrf-token") or ""
