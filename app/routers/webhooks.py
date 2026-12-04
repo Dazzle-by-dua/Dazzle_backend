@@ -129,12 +129,11 @@ async def handle_razorpay_webhook(
 
             if order.get("paymentStatus") == "Paid":
                 logger.info(f"Order {order['id']} is already marked as Paid.")
-                if not order.get("notifications", {}).get("admin_new_order_sent"):
-                    try:
-                        from app.resend_service import send_new_order_admin_notification
-                        await send_new_order_admin_notification(order, db)
-                    except Exception as notify_err:
-                        logger.warning(f"Resend notification retry error for order {order['id']}: {notify_err}")
+                try:
+                    from app.resend_service import dispatch_verified_order_emails
+                    await dispatch_verified_order_emails(order, db, is_retry=True)
+                except Exception as notify_err:
+                    logger.warning(f"Resend notification retry error for order {order['id']}: {notify_err}")
             else:
                 method = payment_entity.get("method")
                 pay_method_label = f"Razorpay ({method.upper()})" if method else "Razorpay Online"
@@ -145,7 +144,8 @@ async def handle_razorpay_webhook(
                     "razorpay_payment_id": rzp_payment_id or order.get("razorpay_payment_id"),
                     "razorpay_order_id": rzp_order_id or order.get("razorpay_order_id"),
                     "paid_at": now_iso,
-                    "updated_at": now_iso
+                    "updated_at": now_iso,
+                    "notifications.customer_order_confirmation_eligible": True
                 }
                 if not order.get("customer_email") and order.get("email") and not order.get("is_guest"):
                     webhook_set["customer_email"] = order["email"].strip().lower()
@@ -166,8 +166,8 @@ async def handle_razorpay_webhook(
                         logger.warning(f"Post-payment processing notice for Order #{order['id']}: {post_err}")
 
                     try:
-                        from app.resend_service import send_new_order_admin_notification
-                        await send_new_order_admin_notification(updated_order, db)
+                        from app.resend_service import dispatch_verified_order_emails
+                        await dispatch_verified_order_emails(updated_order, db, is_retry=False)
                     except Exception as notify_err:
                         logger.warning(f"Resend notification error for order {order['id']}: {notify_err}")
 

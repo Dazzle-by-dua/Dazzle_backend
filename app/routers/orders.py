@@ -663,7 +663,7 @@ async def _finalize_verified_razorpay_payment(
 ) -> dict:
     """
     Atomically transition a verified Razorpay order to Processing/Paid,
-    deduct inventory once, record coupon usage once, and dispatch admin notification once.
+    deduct inventory once, record coupon usage once, and dispatch admin & customer notifications once.
     """
     payment_method_label = "Razorpay Online"
     if pay_details and pay_details.get("method"):
@@ -679,6 +679,7 @@ async def _finalize_verified_razorpay_payment(
         "paymentDetails": pay_details,
         "paid_at": now_iso,
         "updated_at": now_iso,
+        "notifications.customer_order_confirmation_eligible": True,
     }
     if rzp_signature:
         set_fields["razorpay_signature"] = rzp_signature
@@ -708,12 +709,11 @@ async def _finalize_verified_razorpay_payment(
         except Exception as cp_err:
             logger.warning(f"Failed to record coupon usage for verified Order #{order['id']}: {cp_err}")
 
-    if not updated_order.get("notifications", {}).get("admin_new_order_sent"):
-        try:
-            from app.resend_service import send_new_order_admin_notification
-            await send_new_order_admin_notification(updated_order, db)
-        except Exception as notify_err:
-            logger.warning(f"Resend notification error for order {order['id']}: {notify_err}")
+    try:
+        from app.resend_service import dispatch_verified_order_emails
+        await dispatch_verified_order_emails(updated_order, db, is_retry=(upd_res.modified_count == 0))
+    except Exception as notify_err:
+        logger.warning(f"Resend notification error for order {order['id']}: {notify_err}")
 
     return updated_order
 
@@ -780,12 +780,11 @@ async def verify_razorpay_payment_endpoint(payload: RazorpayPaymentVerifyRequest
         existing_pay_id = order.get("razorpay_payment_id")
         if existing_pay_id and existing_pay_id != clean_rzp_payment_id:
             raise HTTPException(status_code=409, detail="Order has already been paid with another payment.")
-        if not order.get("notifications", {}).get("admin_new_order_sent"):
-            try:
-                from app.resend_service import send_new_order_admin_notification
-                await send_new_order_admin_notification(order, db)
-            except Exception as notify_err:
-                logger.warning(f"Resend notification retry error for order {order['id']}: {notify_err}")
+        try:
+            from app.resend_service import dispatch_verified_order_emails
+            await dispatch_verified_order_emails(order, db, is_retry=True)
+        except Exception as notify_err:
+            logger.warning(f"Resend notification retry error for order {order['id']}: {notify_err}")
         return {
             "success": True,
             "message": "Payment already verified and confirmed.",

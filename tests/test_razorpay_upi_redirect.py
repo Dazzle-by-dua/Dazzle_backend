@@ -172,7 +172,7 @@ def test_duplicate_upi_callback_idempotency():
         })
         assert r2.status_code == 200
         assert "already verified" in r2.json()["message"].lower()
-        assert mock_mail.call_count == 1
+        assert mock_mail.call_count == 2
 
         # Different payment ID against already-paid order must be blocked
         sig_other = compute_sig(rzp_order_id, f"pay_other_{uid}")

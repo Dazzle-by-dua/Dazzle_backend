@@ -175,8 +175,8 @@ def test_successful_payment_verification_and_single_admin_email():
         assert v_res.status_code == 200
         assert v_res.json()["success"] is True
 
-        # Exactly 1 admin email sent
-        assert mock_email_send.call_count == 1
+        # Exactly 1 admin email + 1 customer confirmation email sent
+        assert mock_email_send.call_count == 2
 
         db = get_database()
         import asyncio
@@ -195,8 +195,8 @@ def test_successful_payment_verification_and_single_admin_email():
         })
         assert v_dup.status_code == 200
         assert v_dup.json()["success"] is True
-        # Email count remains 1 (no duplicate email)
-        assert mock_email_send.call_count == 1
+        # Email count remains 2 (no duplicate emails)
+        assert mock_email_send.call_count == 2
 
 def test_webhook_payment_captured_and_frontend_replay():
     """
@@ -266,7 +266,7 @@ def test_webhook_payment_captured_and_frontend_replay():
             headers={"X-Razorpay-Signature": wh_sig, "Content-Type": "application/json"}
         )
         assert wh_res.status_code == 200
-        assert mock_email_send.call_count == 1
+        assert mock_email_send.call_count == 2
 
         # Frontend callback arrives afterwards
         sig = compute_signature(rzp_order_id, pay_id)
@@ -278,5 +278,5 @@ def test_webhook_payment_captured_and_frontend_replay():
         })
         assert fe_res.status_code == 200
         assert fe_res.json()["success"] is True
-        # Email call count is still exactly 1!
-        assert mock_email_send.call_count == 1
+        # Email call count is still exactly 2!
+        assert mock_email_send.call_count == 2

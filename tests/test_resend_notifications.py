@@ -258,9 +258,13 @@ def test_cod_order_placement_triggers_resend_notification():
         order_id = order_data["id"]
         assert order_id.startswith("DBD-")
 
-        # Verify Resend was invoked with correct parameters
-        assert mock_send.call_count == 1
-        call_args = mock_send.call_args[0][0]
+        # Verify Resend was invoked once for admin and once for customer
+        assert mock_send.call_count == 2
+        admin_calls = [c[0][0] for c in mock_send.call_args_list if c[0][0]["to"] == ["owner@dazzlebydua.com"]]
+        customer_calls = [c[0][0] for c in mock_send.call_args_list if c[0][0]["to"] == ["fatima@example.com"]]
+        assert len(admin_calls) == 1
+        assert len(customer_calls) == 1
+        call_args = admin_calls[0]
 
         assert call_args["to"] == ["owner@dazzlebydua.com"]
         assert call_args["from"] == "orders@dazzlebydua.com"
@@ -270,6 +274,8 @@ def test_cod_order_placement_triggers_resend_notification():
         assert "PAID & VERIFIED" in call_args["html"]
         assert "Razorpay (UPI)" in call_args["html"]
         assert "product-details.html?id=1" in call_args["html"]
+        assert "Thank you for your order!" in customer_calls[0]["html"]
+        assert "Order Confirmed" in customer_calls[0]["html"]
 
 
 def test_resend_failure_does_not_abort_order_creation():
@@ -514,7 +520,8 @@ def test_duplicate_razorpay_webhook_events_handled_idempotently():
             headers={"X-Razorpay-Signature": sig_captured, "Content-Type": "application/json"}
         )
         assert res_cap.status_code == 200
-        assert mock_send.call_count == 1
+        # 1 admin email + 1 customer confirmation email
+        assert mock_send.call_count == 2
 
         # 2. Second event: order.paid (event_id: evt_paid_102) for the exact same order
         event_order_paid = {
@@ -549,8 +556,8 @@ def test_duplicate_razorpay_webhook_events_handled_idempotently():
             headers={"X-Razorpay-Signature": sig_order_paid, "Content-Type": "application/json"}
         )
         assert res_ord_paid.status_code == 200
-        # Call count must REMAIN 1 because the order is already Paid and notification was already dispatched
-        assert mock_send.call_count == 1
+        # Call count must REMAIN 2 because the order is already Paid and both notifications were already dispatched
+        assert mock_send.call_count == 2
 
         # 3. Third event: Duplicate delivery of exact same payment.captured event
         res_dup = client.post(
@@ -560,7 +567,7 @@ def test_duplicate_razorpay_webhook_events_handled_idempotently():
         )
         assert res_dup.status_code == 200
         assert res_dup.json()["message"] == "Event already processed"
-        assert mock_send.call_count == 1
+        assert mock_send.call_count == 2
 
 
 def test_accurate_payment_status_cod_vs_razorpay():
@@ -648,8 +655,9 @@ def test_accurate_payment_status_cod_vs_razorpay():
         assert res_ver.status_code == 200
         assert res_ver.json()["order"]["paymentStatus"] == "Paid"
 
-        ver_call_args = mock_send.call_args[0][0]
-        assert "PAID & VERIFIED" in ver_call_args["html"]
+        admin_ver_calls = [c[0][0] for c in mock_send.call_args_list if c[0][0]["to"] == ["owner@dazzlebydua.com"]]
+        assert len(admin_ver_calls) == 1
+        assert "PAID & VERIFIED" in admin_ver_calls[0]["html"]
 
 
 
@@ -685,10 +693,12 @@ def test_landmark_in_cod_order_and_resend_email():
 
         asyncio.run(_check_db())
 
-        # Check email payload
-        assert mock_send.call_count == 1
-        call_args = mock_send.call_args[0][0]
-        assert "Opposite Metro Pillar 142" in call_args["html"]
-        assert "Opposite Metro Pillar 142" in call_args["text"]
-        assert "Landmark:" in call_args["html"]
-        assert "Landmark:" in call_args["text"]
+        # Check email payloads (1 admin + 1 customer)
+        assert mock_send.call_count == 2
+        admin_call = [c[0][0] for c in mock_send.call_args_list if c[0][0]["to"] == ["owner@dazzlebydua.com"]][0]
+        cust_call = [c[0][0] for c in mock_send.call_args_list if c[0][0]["to"] == ["zainab@example.com"]][0]
+        for call_args in (admin_call, cust_call):
+            assert "Opposite Metro Pillar 142" in call_args["html"]
+            assert "Opposite Metro Pillar 142" in call_args["text"]
+            assert "Landmark:" in call_args["html"]
+            assert "Landmark:" in call_args["text"]
