@@ -109,3 +109,5 @@ Run the full automated test suite anytime:
 pytest -v
 ```
 *(All integration tests run against isolated mock database configuration with dedicated test credentials).*
+
+Maintained by simrah10.
