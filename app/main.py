@@ -75,6 +75,10 @@ SENSITIVE_NO_STORE_PREFIXES = (
     "/api/dashboard",
 )
 
+CATALOG_NO_CACHE_PREFIXES = (
+    "/api/products",
+)
+
 
 def _apply_security_headers(response, path: str):
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -97,6 +101,10 @@ def _apply_security_headers(response, path: str):
     if any(norm_path.startswith(p) for p in SENSITIVE_NO_STORE_PREFIXES):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         response.headers["Pragma"] = "no-cache"
+    elif any(norm_path == p or norm_path.startswith(f"{p}/") for p in CATALOG_NO_CACHE_PREFIXES):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
 
     return response
 
