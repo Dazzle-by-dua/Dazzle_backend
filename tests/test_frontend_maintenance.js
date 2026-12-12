@@ -483,18 +483,64 @@ async function run() {
 
     // Storefront displays custom message & escapes raw HTML safely on shop.html
     await cdp.send("Page.navigate", { url: `${baseUrl}/shop.html` });
-    await waitUntil(cdp, "Boolean(document.getElementById('dazzle-maintenance-screen'))", "custom maintenance screen on shop");
-    const customFront = await cdp.eval(`({
-      xss: window.__xssFired || false,
-      imgCount: document.getElementById('dazzle-maintenance-screen').querySelectorAll('img').length,
-      ornamentCount: document.getElementById('dazzle-maintenance-screen').querySelectorAll('.dm-ornament').length,
-      brandCount: document.getElementById('dazzle-maintenance-screen').querySelectorAll('.dm-brand').length,
-      text: document.getElementById('dazzle-maintenance-screen').innerText,
-    })`);
+    await waitUntil(cdp, "Boolean(document.getElementById('dazzle-maintenance-screen')) && Boolean(document.querySelector('#dazzle-maintenance-screen .dm-logo')?.complete)", "custom maintenance screen and logo on shop");
+    const customFront = await cdp.eval(`(() => {
+      const scr = document.getElementById('dazzle-maintenance-screen');
+      const card = scr.querySelector('.dm-card');
+      const logo = scr.querySelector('img.dm-logo');
+      const contact = scr.querySelector('.dm-contact');
+      const contactLbl = scr.querySelector('.dm-contact-label');
+      const igLink = scr.querySelector('a.dm-ig-link');
+      const igIcon = scr.querySelector('a.dm-ig-link svg.dm-ig-icon');
+      const title = scr.querySelector('.dm-title');
+      const logoR = logo ? logo.getBoundingClientRect() : null;
+      const contactR = contact ? contact.getBoundingClientRect() : null;
+      const igR = igLink ? igLink.getBoundingClientRect() : null;
+      const cardR = card ? card.getBoundingClientRect() : null;
+      const titleR = title ? title.getBoundingClientRect() : null;
+      return {
+        xss: window.__xssFired || false,
+        imgCount: scr.querySelectorAll('img').length,
+        logoSrcAttr: logo ? logo.getAttribute('src') : null,
+        logoComplete: logo ? Boolean(logo.complete && logo.naturalWidth > 0) : false,
+        logoNaturalRatio: logo && logo.naturalHeight ? (logo.naturalWidth / logo.naturalHeight) : 0,
+        logoRenderedRatio: logoR && logoR.height ? (logoR.width / logoR.height) : 0,
+        logoObjectFit: logo ? getComputedStyle(logo).objectFit : '',
+        logoCentered: (logoR && cardR) ? Math.abs((logoR.left + logoR.width / 2) - (cardR.left + cardR.width / 2)) <= 2 : false,
+        logoAboveTitle: (logoR && titleR) ? (logoR.bottom <= titleR.top + 1) : false,
+        contactLabelText: contactLbl ? contactLbl.textContent.trim() : '',
+        igHref: igLink ? igLink.getAttribute('href') : '',
+        igTarget: igLink ? igLink.getAttribute('target') : '',
+        igRel: igLink ? igLink.getAttribute('rel') : '',
+        igText: igLink ? igLink.textContent.trim() : '',
+        hasIgIcon: Boolean(igIcon),
+        contactBelowLogo: (contactR && logoR) ? (contactR.top >= logoR.bottom - 1) : false,
+        contactAboveTitle: (contactR && titleR) ? (contactR.bottom <= titleR.top + 1) : false,
+        igCentered: (igR && cardR) ? Math.abs((igR.left + igR.width / 2) - (cardR.left + cardR.width / 2)) <= 2 : false,
+        ornamentCount: scr.querySelectorAll('.dm-ornament').length,
+        brandCount: scr.querySelectorAll('.dm-brand').length,
+        text: scr.innerText,
+      };
+    })()`);
     assert.strictEqual(customFront.xss, false, "Storefront executed injected HTML in custom maintenance message!");
-    assert.strictEqual(customFront.imgCount, 0);
-    assert.strictEqual(customFront.ornamentCount, 0, "Star emblem (.dm-ornament) must be removed on Custom template");
-    assert.strictEqual(customFront.brandCount, 0, "Top brand header (.dm-brand) must be removed on Custom template");
+    assert.strictEqual(customFront.imgCount, 1, "Expected single reused logo.png on Custom template");
+    assert.strictEqual(customFront.logoSrcAttr, "logo.png");
+    assert.strictEqual(customFront.logoComplete, true, "Logo failed to load cleanly on Custom template");
+    assert.strictEqual(customFront.logoObjectFit, "contain");
+    assert.strictEqual(customFront.logoCentered, true, "Logo must be horizontally centered");
+    assert.strictEqual(customFront.logoAboveTitle, true, "Logo must appear at top above heading");
+    assert.strictEqual(customFront.contactLabelText, "For any queries, reach out to us");
+    assert.strictEqual(customFront.igHref, "https://www.instagram.com/dazzle.by.dua/");
+    assert.strictEqual(customFront.igTarget, "_blank");
+    assert(customFront.igRel.includes("noopener") && customFront.igRel.includes("noreferrer"));
+    assert.strictEqual(customFront.igText, "@dazzle.by.dua");
+    assert.strictEqual(customFront.hasIgIcon, true, "Instagram icon missing on Custom template");
+    assert.strictEqual(customFront.contactBelowLogo, true, "Contact section must appear below logo");
+    assert.strictEqual(customFront.contactAboveTitle, true, "Contact section must appear above heading");
+    assert.strictEqual(customFront.igCentered, true, "Instagram link must be centered on Custom template");
+    assert(Math.abs(customFront.logoRenderedRatio - customFront.logoNaturalRatio) <= 0.1, "Logo aspect ratio distorted");
+    assert.strictEqual(customFront.ornamentCount, 0);
+    assert.strictEqual(customFront.brandCount, 0);
     assert(customFront.text.includes("Diwali Collection Refresh") && customFront.text.includes("7 PM IST") && customFront.text.includes("With elegance, Dua & Team."));
 
     // Restore built-in Default Template from Admin and re-test all 17 pages cleanly
@@ -535,16 +581,43 @@ async function run() {
     ];
     for (const rel of pagesToVisit) {
       await cdp.send("Page.navigate", { url: `${baseUrl}/${rel}` });
-      await waitUntil(cdp, "Boolean(document.getElementById('dazzle-maintenance-screen'))", `maintenance screen on ${rel}`);
+      await waitUntil(cdp, "Boolean(document.getElementById('dazzle-maintenance-screen')) && Boolean(document.querySelector('#dazzle-maintenance-screen img.dm-logo')?.complete)", `maintenance screen and logo on ${rel}`);
       const pageState = await cdp.eval(`(() => {
         const scr = document.getElementById('dazzle-maintenance-screen');
         const nav = document.querySelector('nav.navbar');
         const canon = document.querySelector('link[rel="canonical"]');
+        const logo = scr ? scr.querySelector('img.dm-logo') : null;
+        const contact = scr ? scr.querySelector('.dm-contact') : null;
+        const contactLbl = scr ? scr.querySelector('.dm-contact-label') : null;
+        const igLink = scr ? scr.querySelector('a.dm-ig-link') : null;
+        const igIcon = scr ? scr.querySelector('a.dm-ig-link svg.dm-ig-icon') : null;
+        const card = scr ? scr.querySelector('.dm-card') : null;
+        const titleEl = scr ? scr.querySelector('.dm-title') : null;
+        const logoR = logo ? logo.getBoundingClientRect() : null;
+        const contactR = contact ? contact.getBoundingClientRect() : null;
+        const igR = igLink ? igLink.getBoundingClientRect() : null;
+        const cardR = card ? card.getBoundingClientRect() : null;
+        const titleR = titleEl ? titleEl.getBoundingClientRect() : null;
         return {
           hasActiveClass: document.documentElement.classList.contains('dazzle-maint-active'),
           screenVisible: scr && getComputedStyle(scr).display !== 'none',
           navDisplay: nav ? getComputedStyle(nav).display : 'none',
           imgCount: scr ? scr.querySelectorAll('img').length : 0,
+          logoSrcAttr: logo ? logo.getAttribute('src') : null,
+          logoLoaded: logo ? Boolean(logo.complete && logo.naturalWidth > 0) : false,
+          logoObjectFit: logo ? getComputedStyle(logo).objectFit : '',
+          logoWidth: logoR ? Math.round(logoR.width) : 0,
+          logoCentered: (logoR && cardR) ? Math.abs((logoR.left + logoR.width / 2) - (cardR.left + cardR.width / 2)) <= 2 : false,
+          logoAboveTitle: (logoR && titleR) ? (logoR.bottom <= titleR.top + 1) : false,
+          contactLabelText: contactLbl ? contactLbl.textContent.trim() : '',
+          igHref: igLink ? igLink.getAttribute('href') : '',
+          igTarget: igLink ? igLink.getAttribute('target') : '',
+          igRel: igLink ? igLink.getAttribute('rel') : '',
+          igText: igLink ? igLink.textContent.trim() : '',
+          hasIgIcon: Boolean(igIcon),
+          contactBelowLogo: (contactR && logoR) ? (contactR.top >= logoR.bottom - 1) : false,
+          contactAboveTitle: (contactR && titleR) ? (contactR.bottom <= titleR.top + 1) : false,
+          igCentered: (igR && cardR) ? Math.abs((igR.left + igR.width / 2) - (cardR.left + cardR.width / 2)) <= 2 : false,
           ornamentCount: scr ? scr.querySelectorAll('.dm-ornament').length : 0,
           brandCount: scr ? scr.querySelectorAll('.dm-brand').length : 0,
           text: scr ? scr.innerText : '',
@@ -556,9 +629,24 @@ async function run() {
       assert.strictEqual(pageState.hasActiveClass, true, `Missing dazzle-maint-active on ${rel}`);
       assert.strictEqual(pageState.screenVisible, true, `Maintenance screen hidden on ${rel}`);
       assert.strictEqual(pageState.navDisplay, "none", `Normal navbar still visible during maintenance on ${rel}`);
-      assert.strictEqual(pageState.imgCount, 0, `Logo image must not appear on ${rel}`);
-      assert.strictEqual(pageState.ornamentCount, 0, `Star emblem (.dm-ornament) must be removed on ${rel}`);
-      assert.strictEqual(pageState.brandCount, 0, `Top brand header (.dm-brand) must be removed on ${rel}`);
+      assert.strictEqual(pageState.imgCount, 1, `Expected reused logo.png on ${rel}`);
+      assert.strictEqual(pageState.logoSrcAttr, "logo.png");
+      assert.strictEqual(pageState.logoLoaded, true, `logo.png failed to load on ${rel}`);
+      assert.strictEqual(pageState.logoObjectFit, "contain", `logo.png object-fit must be contain on ${rel}`);
+      assert.strictEqual(pageState.logoCentered, true, `logo.png must be centered on ${rel}`);
+      assert.strictEqual(pageState.logoAboveTitle, true, `logo.png must be at top above heading on ${rel}`);
+      assert.strictEqual(pageState.contactLabelText, "For any queries, reach out to us", `Missing contact text on ${rel}`);
+      assert.strictEqual(pageState.igHref, "https://www.instagram.com/dazzle.by.dua/");
+      assert.strictEqual(pageState.igTarget, "_blank");
+      assert(pageState.igRel.includes("noopener") && pageState.igRel.includes("noreferrer"));
+      assert.strictEqual(pageState.igText, "@dazzle.by.dua");
+      assert.strictEqual(pageState.hasIgIcon, true, `Missing Instagram icon on ${rel}`);
+      assert.strictEqual(pageState.contactBelowLogo, true, `Contact block must be below logo on ${rel}`);
+      assert.strictEqual(pageState.contactAboveTitle, true, `Contact block must be above heading on ${rel}`);
+      assert.strictEqual(pageState.igCentered, true, `Instagram handle must be centered on ${rel}`);
+      assert(pageState.logoWidth >= 60 && pageState.logoWidth <= 110, `Unexpected desktop logo size ${pageState.logoWidth}px on ${rel}`);
+      assert.strictEqual(pageState.ornamentCount, 0, `Star emblem (.dm-ornament) must remain removed on ${rel}`);
+      assert.strictEqual(pageState.brandCount, 0, `Top brand header (.dm-brand) must remain removed on ${rel}`);
       assert(!pageState.title.startsWith("Maintenance"), `Original document.title must be preserved on ${rel}, got: ${pageState.title}`);
       assert(pageState.title.includes("Dazzle by Dua"), `Expected original brand title on ${rel}, got: ${pageState.title}`);
       if (["index.html", "shop.html", "offers.html", "about.html"].includes(rel)) {
@@ -570,8 +658,27 @@ async function run() {
     // Mobile storefront viewport check while Maintenance ON (320px, 375px, 768px)
     for (const w of [320, 375, 768]) {
       await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: 740, deviceScaleFactor: 2, mobile: w < 768 });
-      const mobMaint = await cdp.eval(`({ sw: document.documentElement.scrollWidth, iw: window.innerWidth })`);
+      const mobMaint = await cdp.eval(`(() => {
+        const logo = document.querySelector('#dazzle-maintenance-screen img.dm-logo');
+        const ig = document.querySelector('#dazzle-maintenance-screen a.dm-ig-link');
+        const card = document.querySelector('#dazzle-maintenance-screen .dm-card');
+        const r = logo ? logo.getBoundingClientRect() : null;
+        const igR = ig ? ig.getBoundingClientRect() : null;
+        const c = card ? card.getBoundingClientRect() : null;
+        return {
+          sw: document.documentElement.scrollWidth,
+          iw: window.innerWidth,
+          logoLoaded: logo ? Boolean(logo.complete && logo.naturalWidth > 0) : false,
+          logoWidth: r ? Math.round(r.width) : 0,
+          logoCentered: (r && c) ? Math.abs((r.left + r.width / 2) - (c.left + c.width / 2)) <= 2 : false,
+          igCentered: (igR && c) ? Math.abs((igR.left + igR.width / 2) - (c.left + c.width / 2)) <= 2 : false,
+        };
+      })()`);
       assert(mobMaint.sw <= mobMaint.iw + 1, `Maintenance screen horizontal overflow at ${w}px (${mobMaint.sw}/${mobMaint.iw})`);
+      assert.strictEqual(mobMaint.logoLoaded, true, `logo.png not loaded on ${w}px mobile`);
+      assert.strictEqual(mobMaint.logoCentered, true, `logo.png not centered on ${w}px mobile`);
+      assert.strictEqual(mobMaint.igCentered, true, `Instagram handle not centered on ${w}px mobile`);
+      assert(mobMaint.logoWidth >= 60 && mobMaint.logoWidth <= 110, `Unexpected mobile logo width ${mobMaint.logoWidth}px at ${w}px`);
     }
     console.log(`PASS: All ${pagesToVisit.length} customer storefront pages display branded maintenance screen on desktop & mobile`);
 
