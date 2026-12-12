@@ -487,10 +487,14 @@ async function run() {
     const customFront = await cdp.eval(`({
       xss: window.__xssFired || false,
       imgCount: document.getElementById('dazzle-maintenance-screen').querySelectorAll('img').length,
+      ornamentCount: document.getElementById('dazzle-maintenance-screen').querySelectorAll('.dm-ornament').length,
+      brandCount: document.getElementById('dazzle-maintenance-screen').querySelectorAll('.dm-brand').length,
       text: document.getElementById('dazzle-maintenance-screen').innerText,
     })`);
     assert.strictEqual(customFront.xss, false, "Storefront executed injected HTML in custom maintenance message!");
     assert.strictEqual(customFront.imgCount, 0);
+    assert.strictEqual(customFront.ornamentCount, 0, "Star emblem (.dm-ornament) must be removed on Custom template");
+    assert.strictEqual(customFront.brandCount, 0, "Top brand header (.dm-brand) must be removed on Custom template");
     assert(customFront.text.includes("Diwali Collection Refresh") && customFront.text.includes("7 PM IST") && customFront.text.includes("With elegance, Dua & Team."));
 
     // Restore built-in Default Template from Admin and re-test all 17 pages cleanly
@@ -540,6 +544,9 @@ async function run() {
           hasActiveClass: document.documentElement.classList.contains('dazzle-maint-active'),
           screenVisible: scr && getComputedStyle(scr).display !== 'none',
           navDisplay: nav ? getComputedStyle(nav).display : 'none',
+          imgCount: scr ? scr.querySelectorAll('img').length : 0,
+          ornamentCount: scr ? scr.querySelectorAll('.dm-ornament').length : 0,
+          brandCount: scr ? scr.querySelectorAll('.dm-brand').length : 0,
           text: scr ? scr.innerText : '',
           title: document.title,
           canonical: canon ? canon.getAttribute('href') : null,
@@ -549,12 +556,15 @@ async function run() {
       assert.strictEqual(pageState.hasActiveClass, true, `Missing dazzle-maint-active on ${rel}`);
       assert.strictEqual(pageState.screenVisible, true, `Maintenance screen hidden on ${rel}`);
       assert.strictEqual(pageState.navDisplay, "none", `Normal navbar still visible during maintenance on ${rel}`);
+      assert.strictEqual(pageState.imgCount, 0, `Logo image must not appear on ${rel}`);
+      assert.strictEqual(pageState.ornamentCount, 0, `Star emblem (.dm-ornament) must be removed on ${rel}`);
+      assert.strictEqual(pageState.brandCount, 0, `Top brand header (.dm-brand) must be removed on ${rel}`);
       assert(!pageState.title.startsWith("Maintenance"), `Original document.title must be preserved on ${rel}, got: ${pageState.title}`);
       assert(pageState.title.includes("Dazzle by Dua"), `Expected original brand title on ${rel}, got: ${pageState.title}`);
       if (["index.html", "shop.html", "offers.html", "about.html"].includes(rel)) {
         assert(pageState.canonical && pageState.canonical.startsWith("https://dazzlebydua.com/"), `Canonical tag missing on ${rel}`);
       }
-      assert(pageState.text.includes("DAZZLE BY DUA") && pageState.text.includes("polishing things up") && pageState.text.includes("With love, Team Dazzle by Dua"));
+      assert(pageState.text.includes("polishing things up") && pageState.text.includes("With love, Team Dazzle by Dua"));
     }
 
     // Mobile storefront viewport check while Maintenance ON (320px, 375px, 768px)
