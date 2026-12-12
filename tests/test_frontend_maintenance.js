@@ -167,9 +167,18 @@ async function waitUntil(cdp, jsCondition, label = "condition") {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+const DEFAULT_MAINTENANCE_MESSAGE = {
+  heading: "We\u2019re polishing things up!",
+  description: "We\u2019re currently making a few improvements to bring you a better shopping experience.",
+  additionalMessage: "Our website will be back shortly. Thank you for your patience and understanding.",
+  closingText: "With love, Team Dazzle by Dua.",
+};
+
 function createServerState() {
   return {
     maintenanceMode: false,
+    maintenanceTemplate: "default",
+    maintenanceCustomMessage: null,
     failNextMaintenanceCheck: false,
     failNextMaintenanceUpdate: false,
     delayNextMaintenanceMs: 0,
@@ -186,6 +195,16 @@ function createServerState() {
       freeShippingThreshold: 2500,
       social: { instagram: "https://instagram.com/dazzle.by.dua", whatsapp: "https://wa.me/916309139498" },
     },
+  };
+}
+
+function getMaintenanceResponse(state) {
+  const useCustom = state.maintenanceTemplate === "custom" && state.maintenanceCustomMessage;
+  return {
+    maintenanceMode: state.maintenanceMode,
+    maintenanceTemplate: useCustom ? "custom" : "default",
+    maintenanceMessage: useCustom ? { ...state.maintenanceCustomMessage } : { ...DEFAULT_MAINTENANCE_MESSAGE },
+    maintenanceCustomMessage: state.maintenanceCustomMessage ? { ...state.maintenanceCustomMessage } : null,
   };
 }
 
@@ -211,7 +230,7 @@ function startServer(state) {
               return res.end(JSON.stringify({ detail: "Simulated backend outage" }));
             }
             res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0" });
-            return res.end(JSON.stringify({ maintenanceMode: state.maintenanceMode }));
+            return res.end(JSON.stringify(getMaintenanceResponse(state)));
           };
           if (state.delayNextMaintenanceMs > 0) {
             const ms = state.delayNextMaintenanceMs;
@@ -232,9 +251,28 @@ function startServer(state) {
             }
             const parsed = JSON.parse(raw || "{}");
             state.patchCalls++;
-            state.maintenanceMode = Boolean(parsed.maintenanceMode);
+            if (typeof parsed.maintenanceMode === "boolean") {
+              state.maintenanceMode = parsed.maintenanceMode;
+            }
+            if (parsed.maintenanceCustomMessage && typeof parsed.maintenanceCustomMessage === "object") {
+              state.maintenanceCustomMessage = {
+                heading: String(parsed.maintenanceCustomMessage.heading || "").trim(),
+                description: String(parsed.maintenanceCustomMessage.description || "").trim(),
+                additionalMessage: String(parsed.maintenanceCustomMessage.additionalMessage || "").trim(),
+                closingText: String(parsed.maintenanceCustomMessage.closingText || "").trim(),
+              };
+            }
+            if (parsed.maintenanceTemplate === "custom") {
+              if (!state.maintenanceCustomMessage || (!state.maintenanceCustomMessage.heading && !state.maintenanceCustomMessage.description)) {
+                res.writeHead(400, { "Content-Type": "application/json" });
+                return res.end(JSON.stringify({ detail: "No saved custom message yet." }));
+              }
+              state.maintenanceTemplate = "custom";
+            } else if (parsed.maintenanceTemplate === "default") {
+              state.maintenanceTemplate = "default";
+            }
             res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-            return res.end(JSON.stringify({ maintenanceMode: state.maintenanceMode }));
+            return res.end(JSON.stringify(getMaintenanceResponse(state)));
           });
           return;
         }
@@ -242,7 +280,13 @@ function startServer(state) {
       if (cleanPath === "/api/settings") {
         const sendSettings = () => {
           res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0" });
-          return res.end(JSON.stringify({ ...state.settings, maintenanceMode: state.maintenanceMode }));
+          const m = getMaintenanceResponse(state);
+          return res.end(JSON.stringify({
+            ...state.settings,
+            maintenanceMode: m.maintenanceMode,
+            maintenanceTemplate: m.maintenanceTemplate,
+            maintenanceCustomMessage: m.maintenanceCustomMessage,
+          }));
         };
         if (state.delayNextSettingsMs > 0) {
           const ms = state.delayNextSettingsMs;
@@ -373,6 +417,8 @@ async function run() {
     const onAdmin = await cdp.eval(`(() => ({
       dashBadge: document.getElementById('dash-maintenance-badge').textContent.trim(),
       settingsBadge: document.getElementById('settings-maintenance-badge').textContent.trim(),
+      dashTpl: document.getElementById('dash-maintenance-tpl-badge').textContent.trim(),
+      settingsTpl: document.getElementById('settings-maintenance-tpl-badge').textContent.trim(),
       settingsChecked: document.getElementById('settings-maintenance-switch').checked,
       fbClass: document.getElementById('settings-maintenance-feedback').className,
       fbText: document.getElementById('settings-maintenance-feedback').textContent.trim(),
@@ -380,9 +426,79 @@ async function run() {
     assert.strictEqual(state.maintenanceMode, true);
     assert.strictEqual(onAdmin.dashBadge, "ON");
     assert.strictEqual(onAdmin.settingsBadge, "ON");
+    assert(onAdmin.dashTpl.includes("Default Template"));
+    assert(onAdmin.settingsTpl.includes("Default Template"));
     assert.strictEqual(onAdmin.settingsChecked, true);
     assert(onAdmin.fbClass.includes("is-success"));
     assert(onAdmin.fbText.toLowerCase().includes("enabled"));
+
+    // Check Preview modal for Default Template
+    await cdp.eval(`document.getElementById('maint-preview-btn').click();`);
+    await waitUntil(cdp, "document.getElementById('modal-maintenance-preview').classList.contains('open')", "default preview open");
+    const defPrev = await cdp.eval(`(() => ({
+      pill: document.getElementById('maint-preview-source-pill').textContent.trim(),
+      cardText: document.getElementById('maint-preview-card').innerText,
+    }))()`);
+    assert(defPrev.pill.includes("Default Template"));
+    assert(defPrev.cardText.includes("polishing things up"));
+    await cdp.eval(`AdminApp.closeModal('modal-maintenance-preview');`);
+
+    // Save Custom Message (including potential XSS string to confirm safe escaping via textContent)
+    await cdp.eval(`
+      window.__xssFired = false;
+      document.getElementById('maint-custom-heading').value = 'Diwali Collection Refresh <img src=x onerror="window.__xssFired=true">';
+      document.getElementById('maint-custom-desc').value = 'Preparing curated festive designs for our patrons.';
+      document.getElementById('maint-custom-extra').value = 'Storefront reopens at 7 PM IST.';
+      document.getElementById('maint-custom-closing').value = 'With elegance, Dua & Team.';
+      document.getElementById('maint-preview-custom-btn').click();
+    `);
+    await waitUntil(cdp, "document.getElementById('modal-maintenance-preview').classList.contains('open')", "custom draft preview open");
+    const draftPrev = await cdp.eval(`({
+      xss: window.__xssFired,
+      text: document.getElementById('maint-preview-card').innerText,
+      imgCount: document.getElementById('maint-preview-card').querySelectorAll('img').length,
+    })`);
+    assert.strictEqual(draftPrev.xss, false, "Custom draft preview executed injected HTML/JS!");
+    assert.strictEqual(draftPrev.imgCount, 0, "Custom text must not be parsed as HTML tags");
+    assert(draftPrev.text.includes("Diwali Collection Refresh") && draftPrev.text.includes("Dua & Team."));
+    await cdp.eval(`AdminApp.closeModal('modal-maintenance-preview'); document.getElementById('maint-save-custom-btn').click();`);
+    await waitUntil(cdp, "document.getElementById('settings-maintenance-tpl-badge').textContent.includes('Custom Message')", "custom template selected after save");
+    assert.strictEqual(state.maintenanceTemplate, "custom");
+    assert(state.maintenanceCustomMessage && state.maintenanceCustomMessage.heading.includes("Diwali Collection Refresh"));
+
+    // Restore Default Template -> built-in becomes active while custom message remains saved
+    await cdp.eval(`document.getElementById('maint-restore-default-btn').click();`);
+    await waitUntil(cdp, "document.getElementById('settings-maintenance-tpl-badge').textContent.includes('Default Template')", "restored default template");
+    assert.strictEqual(state.maintenanceTemplate, "default");
+    assert(state.maintenanceCustomMessage && state.maintenanceCustomMessage.heading.includes("Diwali Collection Refresh"), "Saved custom message must NOT be wiped when restoring Default Template");
+
+    // Disable OFF, re-enable ON, switch back to saved Custom Message -> reuses saved custom message without re-entering
+    await cdp.eval(`document.getElementById('settings-maintenance-btn').click(); document.getElementById('maint-confirm-submit').click();`);
+    await waitUntil(cdp, "document.getElementById('settings-maintenance-badge').textContent.trim() === 'OFF'", "off before reuse test");
+    await cdp.eval(`document.getElementById('settings-maintenance-btn').click(); document.getElementById('maint-confirm-submit').click();`);
+    await waitUntil(cdp, "document.getElementById('settings-maintenance-badge').textContent.trim() === 'ON'", "on for reuse test");
+    await cdp.eval(`document.getElementById('maint-tpl-custom-btn').click();`);
+    await waitUntil(cdp, "document.getElementById('settings-maintenance-tpl-badge').textContent.includes('Custom Message')", "reused saved custom message");
+    assert.strictEqual(state.maintenanceTemplate, "custom");
+
+    // Storefront displays custom message & escapes raw HTML safely on shop.html
+    await cdp.send("Page.navigate", { url: `${baseUrl}/shop.html` });
+    await waitUntil(cdp, "Boolean(document.getElementById('dazzle-maintenance-screen'))", "custom maintenance screen on shop");
+    const customFront = await cdp.eval(`({
+      xss: window.__xssFired || false,
+      imgCount: document.getElementById('dazzle-maintenance-screen').querySelectorAll('img').length,
+      text: document.getElementById('dazzle-maintenance-screen').innerText,
+    })`);
+    assert.strictEqual(customFront.xss, false, "Storefront executed injected HTML in custom maintenance message!");
+    assert.strictEqual(customFront.imgCount, 0);
+    assert(customFront.text.includes("Diwali Collection Refresh") && customFront.text.includes("7 PM IST") && customFront.text.includes("With elegance, Dua & Team."));
+
+    // Restore built-in Default Template from Admin and re-test all 17 pages cleanly
+    await cdp.send("Page.navigate", { url: `${baseUrl}/admin/index.html` });
+    await waitUntil(cdp, "Boolean(document.getElementById('maint-restore-default-btn'))", "admin ready to restore default");
+    await cdp.eval(`AdminApp.navigateTo('settings'); document.getElementById('maint-restore-default-btn').click();`);
+    await waitUntil(cdp, "document.getElementById('settings-maintenance-tpl-badge').textContent.includes('Default Template')", "default template restored for page sweep");
+    console.log("PASS: Template management (Save Custom, Preview, XSS safety, Switch, Reuse across OFF/ON, Restore Default preserving custom text)");
 
     // Check Admin Panel mobile responsiveness with Maintenance ON
     for (const w of [320, 375, 425, 768]) {

@@ -376,6 +376,8 @@ DEFAULT_SETTINGS = {
     "freeShippingThreshold": 2500,
     "logoText": "Dazzle by Dua",
     "maintenanceMode": False,
+    "maintenanceTemplate": "default",
+    "maintenanceCustomMessage": None,
     "social": {
         "instagram": "https://instagram.com/dazzlebydua",
         "whatsapp": "https://wa.me/916309139498",

@@ -57,13 +57,18 @@ def reset_maintenance_db():
 def test_default_maintenance_mode_off_and_no_cache_headers():
     res_m = client.get("/api/settings/maintenance")
     assert res_m.status_code == 200
-    assert res_m.json() == {"maintenanceMode": False}
+    body_m = res_m.json()
+    assert body_m["maintenanceMode"] is False
+    assert body_m["maintenanceTemplate"] == "default"
+    assert "polishing things up" in body_m["maintenanceMessage"]["heading"].lower()
+    assert body_m["maintenanceCustomMessage"] is None
     cache_hdr = res_m.headers.get("cache-control", "").lower()
     assert "no-store" in cache_hdr and "no-cache" in cache_hdr
 
     res_s = client.get("/api/settings")
     assert res_s.status_code == 200
     assert res_s.json()["maintenanceMode"] is False
+    assert res_s.json()["maintenanceTemplate"] == "default"
     assert "no-store" in res_s.headers.get("cache-control", "").lower()
 
 
@@ -104,7 +109,22 @@ def test_unauthenticated_and_customer_cannot_change_maintenance_mode():
     client.cookies.clear()
 
     # Maintenance Mode remains OFF
-    assert client.get("/api/settings/maintenance").json() == {"maintenanceMode": False}
+    assert client.get("/api/settings/maintenance").json()["maintenanceMode"] is False
+
+    # Unauthenticated and customer cannot overwrite custom template/message either
+    assert client.patch("/api/settings/maintenance", json={
+        "maintenanceTemplate": "custom",
+        "maintenanceCustomMessage": {
+            "heading": "Hacked",
+            "description": "Hijacked notice",
+        },
+    }).status_code == 401
+    assert client.patch(
+        "/api/settings/maintenance",
+        json={"maintenanceTemplate": "custom"},
+        headers={"Authorization": f"Bearer {cust_token}"},
+    ).status_code == 401
+    assert client.get("/api/settings/maintenance").json()["maintenanceTemplate"] == "default"
 
 
 def test_admin_csrf_enforced_and_toggle_persists_without_losing_other_settings():
@@ -142,7 +162,7 @@ def test_admin_csrf_enforced_and_toggle_persists_without_losing_other_settings()
         headers={"Origin": "https://dazzlebydua.com", "X-CSRF-Token": csrf_tok},
     )
     assert on_res.status_code == 200
-    assert on_res.json() == {"maintenanceMode": True}
+    assert on_res.json()["maintenanceMode"] is True
 
     # Verify DB persistence & intact settings
     db = get_database()
@@ -153,7 +173,7 @@ def test_admin_csrf_enforced_and_toggle_persists_without_losing_other_settings()
     assert row["data"]["freeShippingThreshold"] == 3000
 
     # Public endpoints reflect ON immediately with no-store headers
-    assert client.get("/api/settings/maintenance").json() == {"maintenanceMode": True}
+    assert client.get("/api/settings/maintenance").json()["maintenanceMode"] is True
     assert client.get("/api/settings").json()["maintenanceMode"] is True
 
     # Updating other settings without specifying maintenanceMode preserves ON state
@@ -180,9 +200,93 @@ def test_admin_csrf_enforced_and_toggle_persists_without_losing_other_settings()
         headers={"Origin": "https://dazzlebydua.com", "X-CSRF-Token": csrf_tok},
     )
     assert off_res.status_code == 200
-    assert off_res.json() == {"maintenanceMode": False}
-    assert client.get("/api/settings/maintenance").json() == {"maintenanceMode": False}
+    assert off_res.json()["maintenanceMode"] is False
+    assert client.get("/api/settings/maintenance").json()["maintenanceMode"] is False
     assert client.get("/api/settings").json()["email"] == "vip@dazzlebydua.com"
+
+
+def test_custom_maintenance_template_save_switch_reuse_and_restore_default():
+    csrf_tok = _login_admin_cookie()
+    headers = {"Origin": "https://dazzlebydua.com", "X-CSRF-Token": csrf_tok}
+
+    # Switching to custom before saving any custom message fails with 400
+    no_custom = client.patch(
+        "/api/settings/maintenance",
+        json={"maintenanceTemplate": "custom"},
+        headers=headers,
+    )
+    assert no_custom.status_code == 400
+
+    # Save custom message persistently and activate Custom template
+    custom_payload = {
+        "heading": "Curating Festive Bridal Drops",
+        "description": "Our flagship showcase is refreshing with limited-edition pieces.",
+        "additionalMessage": "Check back at 6:00 PM IST for early access.",
+        "closingText": "With warmth, Dua & Atelier Team",
+    }
+    save_res = client.patch(
+        "/api/settings/maintenance",
+        json={
+            "maintenanceTemplate": "custom",
+            "maintenanceCustomMessage": custom_payload,
+        },
+        headers=headers,
+    )
+    assert save_res.status_code == 200
+    saved_body = save_res.json()
+    assert saved_body["maintenanceMode"] is False
+    assert saved_body["maintenanceTemplate"] == "custom"
+    assert saved_body["maintenanceMessage"] == custom_payload
+    assert saved_body["maintenanceCustomMessage"] == custom_payload
+
+    # Restore Default Template -> built-in wording served while custom message stays saved in DB
+    restore_res = client.patch(
+        "/api/settings/maintenance",
+        json={"maintenanceTemplate": "default"},
+        headers=headers,
+    )
+    assert restore_res.status_code == 200
+    restored = restore_res.json()
+    assert restored["maintenanceTemplate"] == "default"
+    assert "polishing things up" in restored["maintenanceMessage"]["heading"].lower()
+    assert restored["maintenanceCustomMessage"] == custom_payload
+
+    # Enable maintenance, turn OFF, enable ON again and reuse saved custom message without re-posting text
+    assert client.patch("/api/settings/maintenance", json={"maintenanceMode": True}, headers=headers).status_code == 200
+    assert client.patch("/api/settings/maintenance", json={"maintenanceMode": False}, headers=headers).status_code == 200
+    reuse_res = client.patch(
+        "/api/settings/maintenance",
+        json={"maintenanceMode": True, "maintenanceTemplate": "custom"},
+        headers=headers,
+    )
+    assert reuse_res.status_code == 200
+    reused = reuse_res.json()
+    assert reused["maintenanceMode"] is True
+    assert reused["maintenanceTemplate"] == "custom"
+    assert reused["maintenanceMessage"] == custom_payload
+    assert reused["maintenanceCustomMessage"] == custom_payload
+
+    # Updating other store identity fields must preserve active maintenance template & saved custom content
+    id_res = client.put(
+        "/api/settings",
+        json={
+            "siteName": "Dazzle by Dua",
+            "tagline": "Fine Jewellery",
+            "email": "contact@dazzlebydua.com",
+            "phone": "+91 63091 39498",
+            "address": "Bandra West, Mumbai",
+            "currency": "₹",
+            "freeShippingThreshold": 2500,
+        },
+        headers=headers,
+    )
+    assert id_res.status_code == 200
+    assert id_res.json()["maintenanceMode"] is True
+    assert id_res.json()["maintenanceTemplate"] == "custom"
+    assert id_res.json()["maintenanceCustomMessage"] == custom_payload
+
+    # Turn back OFF cleanly
+    assert client.patch("/api/settings/maintenance", json={"maintenanceMode": False}, headers=headers).status_code == 200
 
 
 def test_maintenance_blocks_new_orders_but_preserves_verification_webhooks_and_admin():

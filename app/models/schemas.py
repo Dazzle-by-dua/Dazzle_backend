@@ -646,6 +646,21 @@ class SocialLinks(BaseModel):
     def check_social_urls(cls, v: Optional[str]) -> Optional[str]:
         return validate_safe_url_value(v)
 
+class MaintenanceMessageContent(BaseModel):
+    heading: str = Field(..., min_length=1, max_length=200)
+    description: str = Field(..., min_length=1, max_length=1000)
+    additionalMessage: Optional[str] = Field(default="", max_length=1000)
+    closingText: Optional[str] = Field(default="", max_length=200)
+
+    @field_validator("heading", "description", "additionalMessage", "closingText", mode="before")
+    @classmethod
+    def clean_maintenance_text(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        # Strip ASCII control characters while preserving printable punctuation/Unicode safely
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", "", str(v)).strip()
+
+
 class StoreSettings(BaseModel):
     siteName: str = "Dazzle by Dua"
     tagline: str = "Fine Jewellery"
@@ -657,15 +672,22 @@ class StoreSettings(BaseModel):
     logoText: Optional[str] = "Dazzle by Dua"
     whatsappNumber: Optional[str] = None
     maintenanceMode: Optional[bool] = False
+    maintenanceTemplate: Optional[Literal["default", "custom"]] = "default"
+    maintenanceCustomMessage: Optional[MaintenanceMessageContent] = None
     social: Optional[SocialLinks] = Field(default_factory=SocialLinks)
 
 
 class MaintenanceStatusOut(BaseModel):
     maintenanceMode: bool = False
+    maintenanceTemplate: Literal["default", "custom"] = "default"
+    maintenanceMessage: MaintenanceMessageContent
+    maintenanceCustomMessage: Optional[MaintenanceMessageContent] = None
 
 
 class MaintenanceModeUpdate(BaseModel):
-    maintenanceMode: bool
+    maintenanceMode: Optional[bool] = None
+    maintenanceTemplate: Optional[Literal["default", "custom"]] = None
+    maintenanceCustomMessage: Optional[MaintenanceMessageContent] = None
 
 # ========================================================
 # 9. Navigation Schemas
