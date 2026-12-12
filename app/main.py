@@ -77,6 +77,7 @@ SENSITIVE_NO_STORE_PREFIXES = (
 
 CATALOG_NO_CACHE_PREFIXES = (
     "/api/products",
+    "/api/settings",
 )
 
 

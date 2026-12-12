@@ -1,0 +1,534 @@
+/**
+ * End-to-End Frontend Maintenance Mode Tests
+ * 1. Verifies JS syntax of maintenance.js, script.js, dazzle_api_client.js, admin/admin.js, checkout.html
+ * 2. Verifies every storefront HTML file includes maintenance.js in <head> (before body renders)
+ *    and admin HTML pages never include maintenance.js.
+ * 3. Exercises Admin Panel UI (status ON/OFF, confirmation modal + cancel + save, error handling, mobile 320px-768px).
+ * 4. Exercises Storefront maintenance overlay across customer pages (Home, Shop, Product Details,
+ *    Offers, Cart, Wishlist, Checkout, Orders, Auth, About, Contact), zero content flash, automatic recovery
+ *    when turned OFF (without clearing cache/localStorage), fail-open on unreachable backend, and
+ *    preservation of Razorpay payment verification callbacks on checkout.html while ON.
+ */
+
+const assert = require("assert");
+const fs = require("fs");
+const http = require("http");
+const path = require("path");
+const vm = require("vm");
+const { spawn } = require("child_process");
+
+const FRONTEND_DIR = path.resolve(__dirname, "../../Dazzle_frontend");
+
+const STOREFRONT_PAGES = [
+  "index.html",
+  "shop.html",
+  "product-details.html",
+  "offers.html",
+  "cart.html",
+  "wishlist.html",
+  "checkout.html",
+  "orders.html",
+  "auth.html",
+  "reset-password.html",
+  "about.html",
+  "contact.html",
+  "faqs.html",
+  "privacy-policy.html",
+  "returns.html",
+  "shipping.html",
+  "terms.html",
+];
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+};
+
+function verifyStaticInclusionAndSyntax() {
+  for (const jsRel of ["maintenance.js", "dazzle_api_client.js", "script.js", "analytics.js", path.join("admin", "admin.js"), path.join("admin", "auth.js")]) {
+    const src = fs.readFileSync(path.join(FRONTEND_DIR, jsRel), "utf-8");
+    new vm.Script(src, { filename: jsRel });
+  }
+
+  for (const page of STOREFRONT_PAGES) {
+    const html = fs.readFileSync(path.join(FRONTEND_DIR, page), "utf-8");
+    const headClose = html.toLowerCase().indexOf("</head>");
+    assert(headClose !== -1, `Missing </head> in ${page}`);
+    const headSection = html.slice(0, headClose);
+    assert(/<script\s+src=["']maintenance\.js["']\s*><\/script>/i.test(headSection), `${page} missing <script src="maintenance.js"></script> in <head>`);
+
+    const regex = /<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi;
+    let m;
+    let i = 0;
+    while ((m = regex.exec(html)) !== null) {
+      const attrs = m[1] || "";
+      if (m[2].trim() && !/\bsrc\s*=/i.test(attrs) && !/application\/ld\+json/i.test(attrs)) {
+        new vm.Script(m[2], { filename: `${page}-inline-${++i}.js` });
+      }
+    }
+  }
+
+  const adminDir = path.join(FRONTEND_DIR, "admin");
+  for (const fname of fs.readdirSync(adminDir)) {
+    if (fname.endsWith(".html")) {
+      const html = fs.readFileSync(path.join(adminDir, fname), "utf-8");
+      assert(!/maintenance\.js/i.test(html), `Admin file admin/${fname} must NOT include customer maintenance.js`);
+    }
+  }
+  console.log("PASS: JS syntax verified and <script src='maintenance.js'> confirmed in all 17 storefront pages");
+}
+
+function findChrome() {
+  const candidates = [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  ];
+  return candidates.find((p) => fs.existsSync(p));
+}
+
+async function getFreePort() {
+  return new Promise((resolve) => {
+    const s = http.createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const port = s.address().port;
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+class CDP {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.id = 0;
+    this.pending = new Map();
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.onopen = resolve;
+      this.ws.onerror = reject;
+    });
+    this.ws.onmessage = (evt) => {
+      const msg = JSON.parse(evt.data);
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message));
+        else resolve(msg.result);
+      }
+    };
+  }
+  async send(method, params = {}) {
+    await this.ready;
+    const id = ++this.id;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async eval(expr) {
+    const res = await this.send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+    if (res.exceptionDetails) throw new Error(res.exceptionDetails.text + ": " + JSON.stringify(res.exceptionDetails));
+    return res.result ? res.result.value : undefined;
+  }
+  close() {
+    try { this.ws.close(); } catch (_) {}
+  }
+}
+
+async function waitForWsEndpoint(port) {
+  for (let i = 0; i < 40; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/list`);
+      if (r.ok) {
+        const list = await r.json();
+        const page = list.find((t) => t.type === "page");
+        if (page && page.webSocketDebuggerUrl) return page.webSocketDebuggerUrl;
+      }
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error("Timed out waiting for headless browser DevTools endpoint");
+}
+
+async function waitUntil(cdp, jsCondition, label = "condition") {
+  for (let i = 0; i < 40; i++) {
+    const ok = await cdp.eval(`Boolean(${jsCondition})`).catch(() => false);
+    if (ok) return;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+function createServerState() {
+  return {
+    maintenanceMode: false,
+    failNextMaintenanceCheck: false,
+    failNextMaintenanceUpdate: false,
+    delayNextMaintenanceMs: 0,
+    delayNextSettingsMs: 0,
+    patchCalls: 0,
+    unauthPatchBlocked: 0,
+    settings: {
+      siteName: "Dazzle by Dua",
+      tagline: "Fine Jewellery",
+      email: "contact@dazzlebydua.com",
+      phone: "+91 63091 39498",
+      address: "Luxury Arcade, Bandra West",
+      currency: "₹",
+      freeShippingThreshold: 2500,
+      social: { instagram: "https://instagram.com/dazzle.by.dua", whatsapp: "https://wa.me/916309139498" },
+    },
+  };
+}
+
+function startServer(state) {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const cleanPath = (req.url || "/").split("?")[0];
+
+      if (cleanPath === "/api/auth/csrf") {
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        return res.end(JSON.stringify({ csrf_token: "test_csrf_tok" }));
+      }
+      if (cleanPath === "/api/auth/me") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ username: "admin", name: "Dua", role: "Master Administrator" }));
+      }
+      if (cleanPath === "/api/settings/maintenance") {
+        if (req.method === "GET") {
+          const sendMaintenance = () => {
+            if (state.failNextMaintenanceCheck) {
+              state.failNextMaintenanceCheck = false;
+              res.writeHead(500, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+              return res.end(JSON.stringify({ detail: "Simulated backend outage" }));
+            }
+            res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0" });
+            return res.end(JSON.stringify({ maintenanceMode: state.maintenanceMode }));
+          };
+          if (state.delayNextMaintenanceMs > 0) {
+            const ms = state.delayNextMaintenanceMs;
+            state.delayNextMaintenanceMs = 0;
+            setTimeout(sendMaintenance, ms);
+            return;
+          }
+          return sendMaintenance();
+        }
+        if (req.method === "PATCH" || req.method === "PUT") {
+          let raw = "";
+          req.on("data", (ch) => { raw += ch; });
+          req.on("end", () => {
+            if (state.failNextMaintenanceUpdate) {
+              state.failNextMaintenanceUpdate = false;
+              res.writeHead(500, { "Content-Type": "application/json" });
+              return res.end(JSON.stringify({ detail: "Simulated database write error" }));
+            }
+            const parsed = JSON.parse(raw || "{}");
+            state.patchCalls++;
+            state.maintenanceMode = Boolean(parsed.maintenanceMode);
+            res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+            return res.end(JSON.stringify({ maintenanceMode: state.maintenanceMode }));
+          });
+          return;
+        }
+      }
+      if (cleanPath === "/api/settings") {
+        const sendSettings = () => {
+          res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0" });
+          return res.end(JSON.stringify({ ...state.settings, maintenanceMode: state.maintenanceMode }));
+        };
+        if (state.delayNextSettingsMs > 0) {
+          const ms = state.delayNextSettingsMs;
+          state.delayNextSettingsMs = 0;
+          setTimeout(sendSettings, ms);
+          return;
+        }
+        return sendSettings();
+      }
+      if (cleanPath.startsWith("/api/")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (cleanPath === "/api/products") {
+          return res.end(JSON.stringify([
+            { id: 1, name: "Flower Pendant Necklace", price: 4990, oldPrice: 6990, category: "necklaces", inStock: true, rating: 4.9, reviews: 12, img: "product_flower_necklace.jpg", badges: ["new"] },
+          ]));
+        }
+        if (cleanPath === "/api/categories") return res.end(JSON.stringify([{ id: "necklaces", name: "Necklaces" }]));
+        if (cleanPath === "/api/offers") return res.end(JSON.stringify({ coupons: [], combos: [] }));
+        if (cleanPath === "/api/homepage") return res.end(JSON.stringify({}));
+        if (cleanPath === "/api/navigation") return res.end(JSON.stringify({}));
+        if (cleanPath === "/api/pages") return res.end(JSON.stringify({}));
+        if (cleanPath === "/api/orders/razorpay/verify" || cleanPath === "/api/orders/razorpay/verify-payment") {
+          return res.end(JSON.stringify({
+            success: true,
+            order: { id: "DBD-2026-TEST", customer: "Amina", total: 4990, paymentStatus: "Paid", paymentMethod: "UPI", items: [{ id: 1, name: "Flower Pendant Necklace", price: 4990, qty: 1 }] },
+          }));
+        }
+        return res.end(JSON.stringify([]));
+      }
+
+      let rel = cleanPath === "/" ? "/index.html" : cleanPath;
+      if (rel.endsWith("/")) rel += "index.html";
+      const filePath = path.join(FRONTEND_DIR, rel.replace(/\//g, path.sep));
+      if (!filePath.startsWith(FRONTEND_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        res.writeHead(404);
+        return res.end("Not found");
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+      fs.createReadStream(filePath).pipe(res);
+    });
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+async function run() {
+  verifyStaticInclusionAndSyntax();
+  const chromePath = findChrome();
+  assert(chromePath, "Chrome/Edge executable not found");
+
+  const state = createServerState();
+  const server = await startServer(state);
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const debugPort = await getFreePort();
+  const userDataDir = path.join(require("os").tmpdir(), "dazzle_maint_e2e_" + Date.now());
+
+  const proc = spawn(chromePath, [
+    "--headless=new",
+    "--disable-gpu",
+    `--remote-debugging-port=${debugPort}`,
+    `--user-data-dir=${userDataDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "about:blank",
+  ], { stdio: "ignore" });
+
+  let cdp;
+  try {
+    const wsUrl = await waitForWsEndpoint(debugPort);
+    cdp = new CDP(wsUrl);
+    await cdp.send("Page.enable");
+    await cdp.send("DOM.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `window.API_BASE_URL = ${JSON.stringify(baseUrl)};`,
+    });
+
+    // Seed admin session in origin storage first cleanly
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send("Page.navigate", { url: `${baseUrl}/admin/login.html` });
+    await waitUntil(cdp, "document.readyState === 'complete'", "admin login ready");
+    await cdp.eval(`
+      sessionStorage.setItem('dazzle_admin_session', JSON.stringify({ user: 'Dua', email: 'dua@dazzlebydua.com', role: 'Master Administrator', loginTime: new Date().toISOString() }));
+      sessionStorage.setItem('dazzle_csrf_token', 'test_csrf_tok');
+    `);
+
+    // 1. Admin Panel UI test (Dashboard + Settings + Confirmation Modal + Error handling + Mobile)
+    await cdp.send("Page.navigate", { url: `${baseUrl}/admin/index.html` });
+    await waitUntil(cdp, "Boolean(document.getElementById('dash-maintenance-badge')) && typeof AdminApp !== 'undefined'", "admin dashboard");
+
+    const initAdmin = await cdp.eval(`(() => ({
+      dashBadge: document.getElementById('dash-maintenance-badge').textContent.trim(),
+      settingsBadge: document.getElementById('settings-maintenance-badge').textContent.trim(),
+      maintScreen: document.getElementById('dazzle-maintenance-screen'),
+      dashChecked: document.getElementById('dash-maintenance-switch').checked,
+    }))()`);
+    assert.strictEqual(initAdmin.dashBadge, "OFF");
+    assert.strictEqual(initAdmin.settingsBadge, "OFF");
+    assert.strictEqual(initAdmin.maintScreen, null, "Admin Panel must NEVER be blocked by maintenance screen");
+    assert.strictEqual(initAdmin.dashChecked, false);
+
+    // Clicking Enable opens confirmation modal WITHOUT toggling server yet
+    await cdp.eval(`document.getElementById('dash-maintenance-btn').click();`);
+    const modalOpen = await cdp.eval(`document.getElementById('modal-maintenance-confirm').classList.contains('open')`);
+    assert.strictEqual(modalOpen, true, "Confirmation modal must open before enabling Maintenance Mode");
+    assert.strictEqual(state.maintenanceMode, false, "Backend must NOT change before confirmation");
+
+    // Canceling closes modal cleanly without calling API
+    await cdp.eval(`document.querySelector('#modal-maintenance-confirm .btn-outline').click();`);
+    assert.strictEqual(state.patchCalls, 0);
+
+    // Failed backend update shows error feedback & keeps OFF
+    state.failNextMaintenanceUpdate = true;
+    await cdp.eval(`document.getElementById('dash-maintenance-btn').click(); document.getElementById('maint-confirm-submit').click();`);
+    await waitUntil(cdp, "!document.getElementById('modal-maintenance-confirm').classList.contains('open')", "modal close after error");
+    const errRes = await cdp.eval(`(() => ({
+      badge: document.getElementById('dash-maintenance-badge').textContent.trim(),
+      fbClass: document.getElementById('dash-maintenance-feedback').className,
+      fbText: document.getElementById('dash-maintenance-feedback').textContent.trim(),
+    }))()`);
+    assert.strictEqual(errRes.badge, "OFF");
+    assert(errRes.fbClass.includes("is-error"), `Expected error feedback class, got ${errRes.fbClass}`);
+    assert(errRes.fbText.length > 0);
+
+    // Real confirm enables Maintenance Mode -> ON on Dashboard & Settings
+    await cdp.eval(`AdminApp.navigateTo('settings'); document.getElementById('settings-maintenance-btn').click(); document.getElementById('maint-confirm-submit').click();`);
+    await waitUntil(cdp, "document.getElementById('settings-maintenance-badge').textContent.trim() === 'ON'", "maintenance badge ON");
+    const onAdmin = await cdp.eval(`(() => ({
+      dashBadge: document.getElementById('dash-maintenance-badge').textContent.trim(),
+      settingsBadge: document.getElementById('settings-maintenance-badge').textContent.trim(),
+      settingsChecked: document.getElementById('settings-maintenance-switch').checked,
+      fbClass: document.getElementById('settings-maintenance-feedback').className,
+      fbText: document.getElementById('settings-maintenance-feedback').textContent.trim(),
+    }))()`);
+    assert.strictEqual(state.maintenanceMode, true);
+    assert.strictEqual(onAdmin.dashBadge, "ON");
+    assert.strictEqual(onAdmin.settingsBadge, "ON");
+    assert.strictEqual(onAdmin.settingsChecked, true);
+    assert(onAdmin.fbClass.includes("is-success"));
+    assert(onAdmin.fbText.toLowerCase().includes("enabled"));
+
+    // Check Admin Panel mobile responsiveness with Maintenance ON
+    for (const w of [320, 375, 425, 768]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: 800, deviceScaleFactor: 2, mobile: w < 768 });
+      const admMob = await cdp.eval(`document.documentElement.scrollWidth <= window.innerWidth + 1`);
+      assert.strictEqual(admMob, true, `Admin Settings overflowed at ${w}px`);
+    }
+    console.log("PASS: Admin Panel UI (OFF/ON badges, confirm+cancel modal, error feedback, responsive 320-768px)");
+
+    // 2. Customer Storefront Pages Coverage while Maintenance Mode is ON
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    const pagesToVisit = [
+      "index.html",
+      "shop.html",
+      "product-details.html?id=1",
+      "offers.html",
+      "cart.html",
+      "wishlist.html",
+      "checkout.html",
+      "orders.html",
+      "auth.html",
+      "reset-password.html",
+      "about.html",
+      "contact.html",
+      "faqs.html",
+      "privacy-policy.html",
+      "returns.html",
+      "shipping.html",
+      "terms.html",
+    ];
+    for (const rel of pagesToVisit) {
+      await cdp.send("Page.navigate", { url: `${baseUrl}/${rel}` });
+      await waitUntil(cdp, "Boolean(document.getElementById('dazzle-maintenance-screen'))", `maintenance screen on ${rel}`);
+      const pageState = await cdp.eval(`(() => {
+        const scr = document.getElementById('dazzle-maintenance-screen');
+        const nav = document.querySelector('nav.navbar');
+        const canon = document.querySelector('link[rel="canonical"]');
+        return {
+          hasActiveClass: document.documentElement.classList.contains('dazzle-maint-active'),
+          screenVisible: scr && getComputedStyle(scr).display !== 'none',
+          navDisplay: nav ? getComputedStyle(nav).display : 'none',
+          text: scr ? scr.innerText : '',
+          title: document.title,
+          canonical: canon ? canon.getAttribute('href') : null,
+          bg: getComputedStyle(document.body).backgroundColor,
+        };
+      })()`);
+      assert.strictEqual(pageState.hasActiveClass, true, `Missing dazzle-maint-active on ${rel}`);
+      assert.strictEqual(pageState.screenVisible, true, `Maintenance screen hidden on ${rel}`);
+      assert.strictEqual(pageState.navDisplay, "none", `Normal navbar still visible during maintenance on ${rel}`);
+      assert(!pageState.title.startsWith("Maintenance"), `Original document.title must be preserved on ${rel}, got: ${pageState.title}`);
+      assert(pageState.title.includes("Dazzle by Dua"), `Expected original brand title on ${rel}, got: ${pageState.title}`);
+      if (["index.html", "shop.html", "offers.html", "about.html"].includes(rel)) {
+        assert(pageState.canonical && pageState.canonical.startsWith("https://dazzlebydua.com/"), `Canonical tag missing on ${rel}`);
+      }
+      assert(pageState.text.includes("DAZZLE BY DUA") && pageState.text.includes("polishing things up") && pageState.text.includes("With love, Team Dazzle by Dua"));
+    }
+
+    // Mobile storefront viewport check while Maintenance ON (320px, 375px, 768px)
+    for (const w of [320, 375, 768]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: 740, deviceScaleFactor: 2, mobile: w < 768 });
+      const mobMaint = await cdp.eval(`({ sw: document.documentElement.scrollWidth, iw: window.innerWidth })`);
+      assert(mobMaint.sw <= mobMaint.iw + 1, `Maintenance screen horizontal overflow at ${w}px (${mobMaint.sw}/${mobMaint.iw})`);
+    }
+    console.log(`PASS: All ${pagesToVisit.length} customer storefront pages display branded maintenance screen on desktop & mobile`);
+
+    // 3. Razorpay verification callback bypasses maintenance screen on checkout.html
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send("Page.navigate", {
+      url: `${baseUrl}/checkout.html?razorpay_payment_id=pay_test_1&razorpay_order_id=order_test_1&razorpay_signature=sig_test_1`,
+    });
+    await waitUntil(cdp, "document.readyState === 'complete' && document.getElementById('checkout-success-view').style.display === 'block'", "Razorpay verification success view");
+    const cbScreen = await cdp.eval(`document.getElementById('dazzle-maintenance-screen')`);
+    assert.strictEqual(cbScreen, null, "Razorpay payment callback verification must NOT be blocked by maintenance screen");
+    console.log("PASS: Razorpay verification callback on checkout.html succeeds unimpeded while Maintenance Mode is ON");
+
+    // 4. Disable Maintenance Mode via Admin Panel -> Storefront returns automatically without cache clear
+    await cdp.send("Page.navigate", { url: `${baseUrl}/admin/index.html` });
+    await waitUntil(cdp, "Boolean(document.getElementById('dash-maintenance-badge')) && document.getElementById('dash-maintenance-badge').textContent.trim() === 'ON'", "admin loaded with ON");
+    await cdp.eval(`document.getElementById('dash-maintenance-btn').click(); document.getElementById('maint-confirm-submit').click();`);
+    await waitUntil(cdp, "document.getElementById('dash-maintenance-badge').textContent.trim() === 'OFF'", "maintenance turned OFF");
+
+    for (const rel of ["index.html", "shop.html", "checkout.html"]) {
+      await cdp.send("Page.navigate", { url: `${baseUrl}/${rel}` });
+      await waitUntil(cdp, "document.readyState === 'complete' && !document.documentElement.classList.contains('dazzle-maint-checking')", `normal storefront load on ${rel}`);
+      const liveState = await cdp.eval(`({
+        screen: document.getElementById('dazzle-maintenance-screen'),
+        checking: document.documentElement.classList.contains('dazzle-maint-checking'),
+        active: document.documentElement.classList.contains('dazzle-maint-active'),
+        navDisplay: document.querySelector('nav.navbar') ? getComputedStyle(document.querySelector('nav.navbar')).display : 'none',
+      })`);
+      assert.strictEqual(liveState.screen, null);
+      assert.strictEqual(liveState.checking, false);
+      assert.strictEqual(liveState.active, false);
+      assert(liveState.navDisplay !== "none", `Navbar should be visible on ${rel} when Maintenance is OFF`);
+    }
+    console.log("PASS: Storefront pages return live automatically when Maintenance Mode is disabled");
+
+    // 5. Backend outage safeguard -> fail open cleanly (never enable maintenance screen on error)
+    state.failNextMaintenanceCheck = true;
+    await cdp.send("Page.navigate", { url: `${baseUrl}/shop.html` });
+    await waitUntil(cdp, "document.readyState === 'complete' && !document.documentElement.classList.contains('dazzle-maint-checking')", "fail-open reveal on backend error");
+    const failOpenState = await cdp.eval(`({
+      screen: document.getElementById('dazzle-maintenance-screen'),
+      active: document.documentElement.classList.contains('dazzle-maint-active'),
+      shopGrid: Boolean(document.getElementById('shop-grid')),
+    })`);
+    assert.strictEqual(failOpenState.screen, null);
+    assert.strictEqual(failOpenState.active, false);
+    assert.strictEqual(failOpenState.shopGrid, true);
+    // 6. Slow backend timeout (1200ms) fails open cleanly, then delayed syncFromBackend / applyStatus activates maintenance
+    state.maintenanceMode = true;
+    state.delayNextMaintenanceMs = 3000;
+    state.delayNextSettingsMs = 2400;
+    await cdp.send("Page.navigate", { url: "about:blank" });
+    const navStartedAt = Date.now();
+    await cdp.send("Page.navigate", { url: `${baseUrl}/index.html` });
+    await waitUntil(cdp, "location.pathname.endsWith('/index.html') && document.documentElement.classList.contains('dazzle-maint-checking')", "initial pre-hide active on index.html");
+    await waitUntil(cdp, "!document.documentElement.classList.contains('dazzle-maint-checking')", "1200ms timeout fail-open reveal");
+    const elapsedFailOpen = Date.now() - navStartedAt;
+    const midState = await cdp.eval(`({
+      checking: document.documentElement.classList.contains('dazzle-maint-checking'),
+      active: document.documentElement.classList.contains('dazzle-maint-active'),
+      screen: document.getElementById('dazzle-maintenance-screen'),
+      title: document.title,
+    })`);
+    assert(elapsedFailOpen < 2100, `Expected 1200ms pre-hide timeout to release well before 2100ms, took ${elapsedFailOpen}ms`);
+    assert.strictEqual(midState.checking, false);
+    assert.strictEqual(midState.active, false);
+    assert.strictEqual(midState.screen, null);
+
+    // Wait for delayed /api/settings syncFromBackend() -> DazzleMaintenance.applyStatus(true) activates maintenance screen
+    await waitUntil(cdp, "Boolean(document.getElementById('dazzle-maintenance-screen')) && document.documentElement.classList.contains('dazzle-maint-active')", "delayed applyStatus maintenance activation");
+    const delayedTitle = await cdp.eval(`document.title`);
+    assert(!delayedTitle.startsWith("Maintenance") && delayedTitle.includes("Dazzle by Dua"));
+    state.maintenanceMode = false;
+    console.log(`PASS: 1200ms pre-hide fail-open (${elapsedFailOpen}ms) + delayed applyStatus() activation + title preservation verified`);
+  } finally {
+    if (cdp) cdp.close();
+    try { proc.kill(); } catch (_) {}
+    server.close();
+    try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+run().catch((err) => {
+  console.error("FAIL:", err);
+  process.exit(1);
+});

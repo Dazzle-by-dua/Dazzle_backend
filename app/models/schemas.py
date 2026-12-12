@@ -656,7 +656,16 @@ class StoreSettings(BaseModel):
     freeShippingThreshold: float = 2500
     logoText: Optional[str] = "Dazzle by Dua"
     whatsappNumber: Optional[str] = None
+    maintenanceMode: Optional[bool] = False
     social: Optional[SocialLinks] = Field(default_factory=SocialLinks)
+
+
+class MaintenanceStatusOut(BaseModel):
+    maintenanceMode: bool = False
+
+
+class MaintenanceModeUpdate(BaseModel):
+    maintenanceMode: bool
 
 # ========================================================
 # 9. Navigation Schemas

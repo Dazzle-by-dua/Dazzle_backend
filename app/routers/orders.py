@@ -21,6 +21,7 @@ from app.models.schemas import (
     DeliveryChargeResponse
 )
 from app.delivery_rules import calculate_delivery_charge
+from app.routers.settings import is_maintenance_mode_enabled
 from app.security import (
     get_current_admin,
     get_current_admin_optional,
@@ -546,6 +547,12 @@ async def create_razorpay_order_endpoint(
     appears in their My Orders section immediately after payment confirmation.
     """
     await order_rate_limiter.check_request(request)
+
+    if await is_maintenance_mode_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Store is currently in Maintenance Mode. New orders are temporarily paused."
+        )
 
     if payload.paymentMethod is not None and _is_disallowed_cod_method(payload.paymentMethod):
         raise HTTPException(
@@ -1083,6 +1090,12 @@ async def create_order(
 ):
     """Direct and Cash on Delivery (COD) order creation is disabled; orders must be paid via Razorpay."""
     await order_rate_limiter.check_request(request)
+
+    if await is_maintenance_mode_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Store is currently in Maintenance Mode. New orders are temporarily paused."
+        )
 
     if _is_disallowed_cod_method(payload.paymentMethod):
         raise HTTPException(

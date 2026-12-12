@@ -375,6 +375,7 @@ DEFAULT_SETTINGS = {
     "currency": "₹",
     "freeShippingThreshold": 2500,
     "logoText": "Dazzle by Dua",
+    "maintenanceMode": False,
     "social": {
         "instagram": "https://instagram.com/dazzlebydua",
         "whatsapp": "https://wa.me/916309139498",
