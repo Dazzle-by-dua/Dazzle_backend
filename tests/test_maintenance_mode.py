@@ -429,3 +429,45 @@ def test_db_error_fails_open_without_enabling_maintenance():
         settings = BrokenSettings()
 
     assert asyncio.run(is_maintenance_mode_enabled(BrokenDB())) is False
+
+
+def test_maintenance_head_and_get_uptime_monitoring():
+    """Verify HEAD returns 200 with an empty body while GET preserves its JSON payload."""
+    # Maintenance Mode OFF (default)
+    res_head = client.head("/api/settings/maintenance")
+    assert res_head.status_code == 200
+    assert res_head.content == b""
+    assert res_head.text == ""
+    head_cache = res_head.headers.get("cache-control", "").lower()
+    assert "no-store" in head_cache and "no-cache" in head_cache
+
+    res_get = client.get("/api/settings/maintenance")
+    assert res_get.status_code == 200
+    get_body = res_get.json()
+    assert get_body["maintenanceMode"] is False
+    assert get_body["maintenanceTemplate"] == "default"
+    assert "polishing things up" in get_body["maintenanceMessage"]["heading"].lower()
+    assert get_body["maintenanceCustomMessage"] is None
+
+    # Maintenance Mode ON: HEAD still returns 200 with empty body; GET returns maintenanceMode=True
+    csrf_tok = _login_admin_cookie()
+    on_res = client.patch(
+        "/api/settings/maintenance",
+        json={"maintenanceMode": True},
+        headers={"Origin": "https://dazzlebydua.com", "X-CSRF-Token": csrf_tok},
+    )
+    assert on_res.status_code == 200
+
+    res_head_on = client.head("/api/settings/maintenance")
+    assert res_head_on.status_code == 200
+    assert res_head_on.content == b""
+    assert res_head_on.text == ""
+
+    res_get_on = client.get("/api/settings/maintenance")
+    assert res_get_on.status_code == 200
+    assert res_get_on.json()["maintenanceMode"] is True
+
+    # Unsupported methods remain rejected with 405
+    client.cookies.clear()
+    assert client.post("/api/settings/maintenance").status_code == 405
+    assert client.delete("/api/settings/maintenance").status_code == 405

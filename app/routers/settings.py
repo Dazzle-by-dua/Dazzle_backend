@@ -2,7 +2,7 @@ import copy
 import logging
 import re
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from app.config import WHATSAPP_BUSINESS_NUMBER
 from app.database import get_database
 from app.models.schemas import (
@@ -126,6 +126,12 @@ async def get_maintenance_status():
     row = await db.settings.find_one({"key": "main"})
     raw_data = row["data"] if (row and isinstance(row.get("data"), dict)) else DEFAULT_SETTINGS
     return _build_maintenance_payload(raw_data)
+
+
+@router.head("/maintenance", status_code=200)
+async def head_maintenance_status():
+    """Public HEAD check returning HTTP 200 with an empty body for uptime monitoring."""
+    return Response(status_code=200)
 
 
 @router.patch("/maintenance", response_model=MaintenanceStatusOut)

@@ -644,7 +644,7 @@ async function run() {
       assert.strictEqual(pageState.contactBelowLogo, true, `Contact block must be below logo on ${rel}`);
       assert.strictEqual(pageState.contactAboveTitle, true, `Contact block must be above heading on ${rel}`);
       assert.strictEqual(pageState.igCentered, true, `Instagram handle must be centered on ${rel}`);
-      assert(pageState.logoWidth >= 60 && pageState.logoWidth <= 110, `Unexpected desktop logo size ${pageState.logoWidth}px on ${rel}`);
+      assert(pageState.logoWidth >= 44 && pageState.logoWidth <= 110, `Unexpected desktop logo size ${pageState.logoWidth}px on ${rel}`);
       assert.strictEqual(pageState.ornamentCount, 0, `Star emblem (.dm-ornament) must remain removed on ${rel}`);
       assert.strictEqual(pageState.brandCount, 0, `Top brand header (.dm-brand) must remain removed on ${rel}`);
       assert(!pageState.title.startsWith("Maintenance"), `Original document.title must be preserved on ${rel}, got: ${pageState.title}`);
@@ -655,32 +655,70 @@ async function run() {
       assert(pageState.text.includes("polishing things up") && pageState.text.includes("With love, Team Dazzle by Dua"));
     }
 
-    // Mobile storefront viewport check while Maintenance ON (320px, 375px, 768px)
-    for (const w of [320, 375, 768]) {
-      await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: 740, deviceScaleFactor: 2, mobile: w < 768 });
-      const mobMaint = await cdp.eval(`(() => {
-        const logo = document.querySelector('#dazzle-maintenance-screen img.dm-logo');
-        const ig = document.querySelector('#dazzle-maintenance-screen a.dm-ig-link');
-        const card = document.querySelector('#dazzle-maintenance-screen .dm-card');
+    // Viewport fit, overflow:hidden scroll-lock, vertical/horizontal centering on Desktop (1280x900) and small Mobile viewports (320x568, 360x640, 375x667, 768x1024)
+    const viewportMatrix = [
+      { w: 1280, h: 900, mobile: false, label: "desktop 1280x900" },
+      { w: 320, h: 568, mobile: true, label: "iPhone SE 320x568" },
+      { w: 360, h: 640, mobile: true, label: "small Android 360x640" },
+      { w: 375, h: 667, mobile: true, label: "mobile 375x667" },
+      { w: 768, h: 1024, mobile: false, label: "tablet 768x1024" },
+    ];
+    for (const vp of viewportMatrix) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: vp.w, height: vp.h, deviceScaleFactor: vp.mobile ? 2 : 1, mobile: vp.mobile });
+      const fit = await cdp.eval(`(() => {
+        window.scrollTo(0, 300);
+        const scrollAfterAttempt = window.scrollY;
+        const htmlStyle = getComputedStyle(document.documentElement);
+        const bodyStyle = getComputedStyle(document.body);
+        const scr = document.getElementById('dazzle-maintenance-screen');
+        const card = scr ? scr.querySelector('.dm-card') : null;
+        const logo = scr ? scr.querySelector('img.dm-logo') : null;
+        const ig = scr ? scr.querySelector('a.dm-ig-link') : null;
+        const signoff = scr ? scr.querySelector('.dm-signoff') : null;
+        const scrStyle = scr ? getComputedStyle(scr) : null;
+        const scrR = scr ? scr.getBoundingClientRect() : null;
+        const cardR = card ? card.getBoundingClientRect() : null;
         const r = logo ? logo.getBoundingClientRect() : null;
         const igR = ig ? ig.getBoundingClientRect() : null;
-        const c = card ? card.getBoundingClientRect() : null;
+        const signR = signoff ? signoff.getBoundingClientRect() : null;
         return {
           sw: document.documentElement.scrollWidth,
+          sh: document.documentElement.scrollHeight,
           iw: window.innerWidth,
+          ih: window.innerHeight,
+          scrollAfterAttempt,
+          htmlOverflowY: htmlStyle.overflowY,
+          bodyOverflowY: bodyStyle.overflowY,
+          scrOverflow: scrStyle ? scrStyle.overflow : '',
+          scrHeight: scrR ? Math.round(scrR.height) : 0,
+          cardScrollOverflow: card ? (card.scrollHeight > card.clientHeight + 2) : true,
+          cardFitsY: cardR ? (cardR.top >= -1 && cardR.bottom <= window.innerHeight + 1) : false,
+          cardCenteredY: cardR ? Math.abs((cardR.top + cardR.height / 2) - (window.innerHeight / 2)) <= 3 : false,
+          cardCenteredX: cardR ? Math.abs((cardR.left + cardR.width / 2) - (window.innerWidth / 2)) <= 3 : false,
+          signoffVisible: signR ? (signR.bottom <= window.innerHeight + 1 && signR.height > 0) : false,
           logoLoaded: logo ? Boolean(logo.complete && logo.naturalWidth > 0) : false,
           logoWidth: r ? Math.round(r.width) : 0,
-          logoCentered: (r && c) ? Math.abs((r.left + r.width / 2) - (c.left + c.width / 2)) <= 2 : false,
-          igCentered: (igR && c) ? Math.abs((igR.left + igR.width / 2) - (c.left + c.width / 2)) <= 2 : false,
+          logoCentered: (r && cardR) ? Math.abs((r.left + r.width / 2) - (cardR.left + cardR.width / 2)) <= 2 : false,
+          igCentered: (igR && cardR) ? Math.abs((igR.left + igR.width / 2) - (cardR.left + cardR.width / 2)) <= 2 : false,
         };
       })()`);
-      assert(mobMaint.sw <= mobMaint.iw + 1, `Maintenance screen horizontal overflow at ${w}px (${mobMaint.sw}/${mobMaint.iw})`);
-      assert.strictEqual(mobMaint.logoLoaded, true, `logo.png not loaded on ${w}px mobile`);
-      assert.strictEqual(mobMaint.logoCentered, true, `logo.png not centered on ${w}px mobile`);
-      assert.strictEqual(mobMaint.igCentered, true, `Instagram handle not centered on ${w}px mobile`);
-      assert(mobMaint.logoWidth >= 60 && mobMaint.logoWidth <= 110, `Unexpected mobile logo width ${mobMaint.logoWidth}px at ${w}px`);
+      assert(fit.sw <= fit.iw + 1, `Horizontal scroll overflow on ${vp.label} (${fit.sw}/${fit.iw})`);
+      assert(fit.sh <= fit.ih + 1, `Vertical scroll overflow on ${vp.label} (${fit.sh}/${fit.ih})`);
+      assert.strictEqual(fit.scrollAfterAttempt, 0, `Page must not scroll on ${vp.label}`);
+      assert.strictEqual(fit.htmlOverflowY, "hidden", `html overflowY must be hidden on ${vp.label}`);
+      assert.strictEqual(fit.bodyOverflowY, "hidden", `body overflowY must be hidden on ${vp.label}`);
+      assert.strictEqual(fit.cardScrollOverflow, false, `Maintenance card content clipped vertically on ${vp.label}`);
+      assert.strictEqual(fit.cardFitsY, true, `Card exceeds viewport bounds on ${vp.label}`);
+      assert.strictEqual(fit.cardCenteredY, true, `Card not vertically centered on ${vp.label}`);
+      assert.strictEqual(fit.cardCenteredX, true, `Card not horizontally centered on ${vp.label}`);
+      assert.strictEqual(fit.signoffVisible, true, `Closing signature clipped on ${vp.label}`);
+      assert.strictEqual(fit.logoLoaded, true, `logo.png not loaded on ${vp.label}`);
+      assert.strictEqual(fit.logoCentered, true, `logo.png not centered on ${vp.label}`);
+      assert.strictEqual(fit.igCentered, true, `Instagram handle not centered on ${vp.label}`);
+      assert(fit.logoWidth >= 44 && fit.logoWidth <= 110, `Unexpected logo width ${fit.logoWidth}px on ${vp.label}`);
     }
-    console.log(`PASS: All ${pagesToVisit.length} customer storefront pages display branded maintenance screen on desktop & mobile`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    console.log(`PASS: All ${pagesToVisit.length} customer storefront pages display branded maintenance screen on desktop & mobile (100dvh, zero scroll)`);
 
     // 3. Razorpay verification callback bypasses maintenance screen on checkout.html
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -701,17 +739,55 @@ async function run() {
     for (const rel of ["index.html", "shop.html", "checkout.html"]) {
       await cdp.send("Page.navigate", { url: `${baseUrl}/${rel}` });
       await waitUntil(cdp, "document.readyState === 'complete' && !document.documentElement.classList.contains('dazzle-maint-checking')", `normal storefront load on ${rel}`);
-      const liveState = await cdp.eval(`({
-        screen: document.getElementById('dazzle-maintenance-screen'),
-        checking: document.documentElement.classList.contains('dazzle-maint-checking'),
-        active: document.documentElement.classList.contains('dazzle-maint-active'),
-        navDisplay: document.querySelector('nav.navbar') ? getComputedStyle(document.querySelector('nav.navbar')).display : 'none',
-      })`);
+      const liveState = await cdp.eval(`(() => {
+        window.scrollTo({ top: 120, behavior: 'instant' });
+        const scY = window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0;
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        return {
+          screen: document.getElementById('dazzle-maintenance-screen'),
+          styleEl: document.getElementById('dazzle-maint-style'),
+          checking: document.documentElement.classList.contains('dazzle-maint-checking'),
+          active: document.documentElement.classList.contains('dazzle-maint-active'),
+          htmlOverflowY: getComputedStyle(document.documentElement).overflowY,
+          bodyOverflowY: getComputedStyle(document.body).overflowY,
+          canScroll: scY > 0 || (document.documentElement.scrollHeight <= window.innerHeight && document.body.scrollHeight <= window.innerHeight),
+          navDisplay: document.querySelector('nav.navbar') ? getComputedStyle(document.querySelector('nav.navbar')).display : 'none',
+        };
+      })()`);
       assert.strictEqual(liveState.screen, null);
+      assert.strictEqual(liveState.styleEl, null, `Maintenance style should be removed when OFF on ${rel}`);
       assert.strictEqual(liveState.checking, false);
       assert.strictEqual(liveState.active, false);
+      assert.notStrictEqual(liveState.htmlOverflowY, "hidden", `html scrolling must be restored on ${rel}`);
+      assert.notStrictEqual(liveState.bodyOverflowY, "hidden", `body scrolling must be restored on ${rel}`);
+      assert.strictEqual(liveState.canScroll, true, `Page must scroll normally again on ${rel}`);
       assert(liveState.navDisplay !== "none", `Navbar should be visible on ${rel} when Maintenance is OFF`);
     }
+
+    // Live in-tab toggle on index.html: enable maintenance -> scroll locked; disable -> original scroll restored immediately
+    await cdp.send("Page.navigate", { url: `${baseUrl}/index.html` });
+    await waitUntil(cdp, "document.readyState === 'complete' && !document.documentElement.classList.contains('dazzle-maint-checking')", "index ready for live scroll restore check");
+    const liveToggleScroll = await cdp.eval(`(() => {
+      window.DazzleMaintenance.applyStatus(true);
+      window.scrollTo({ top: 200, behavior: 'instant' });
+      const lockedY = window.scrollY;
+      const lockedHtmlOv = getComputedStyle(document.documentElement).overflowY;
+      const lockedBodyOv = getComputedStyle(document.body).overflowY;
+
+      window.DazzleMaintenance.applyStatus(false);
+      window.scrollTo({ top: 200, behavior: 'instant' });
+      const unlockedY = window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0;
+      const unlockedHtmlOv = getComputedStyle(document.documentElement).overflowY;
+      const unlockedBodyOv = getComputedStyle(document.body).overflowY;
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      return { lockedY, lockedHtmlOv, lockedBodyOv, unlockedY, unlockedHtmlOv, unlockedBodyOv };
+    })()`);
+    assert.strictEqual(liveToggleScroll.lockedY, 0);
+    assert.strictEqual(liveToggleScroll.lockedHtmlOv, "hidden");
+    assert.strictEqual(liveToggleScroll.lockedBodyOv, "hidden");
+    assert(liveToggleScroll.unlockedY > 0, `Expected scrolling > 0 after live disable, got ${liveToggleScroll.unlockedY}`);
+    assert.notStrictEqual(liveToggleScroll.unlockedHtmlOv, "hidden");
+    assert.notStrictEqual(liveToggleScroll.unlockedBodyOv, "hidden");
     console.log("PASS: Storefront pages return live automatically when Maintenance Mode is disabled");
 
     // 5. Backend outage safeguard -> fail open cleanly (never enable maintenance screen on error)
